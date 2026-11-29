@@ -411,9 +411,10 @@ def open_root_directory(root):
         raise
 
 
-def find_matches(root):
+def find_matches(root, summary=False):
     root = Path(root).resolve()
     findings = []
+    locations = {}
     providers = {provider: 0 for provider in PROVIDER_PATTERNS}
     files_scanned = 0
     anchored = (
@@ -450,11 +451,19 @@ def find_matches(root):
                     if not matched_patterns:
                         continue
                     providers[provider] += 1
+                    relative_path = str(path.relative_to(root))
+                    if summary:
+                        location = locations.setdefault((relative_path, provider), {
+                            "path": relative_path, "provider": provider,
+                            "first_line": lineno, "matches": 0,
+                        })
+                        location["matches"] += 1
+                        continue
                     signals = list(
                         dict.fromkeys(SIGNAL_LABELS[pattern] for pattern in matched_patterns)
                     )
                     finding = {
-                        "path": str(path.relative_to(root)),
+                        "path": relative_path,
                         "line": lineno,
                         "provider": provider,
                         "pattern": LEGACY_PATTERN_ALIASES.get(
@@ -471,9 +480,9 @@ def find_matches(root):
     return {
         "root": str(root),
         "files_scanned": files_scanned,
-        "matches": len(findings),
+        "matches": sum(providers.values()),
         "providers": providers,
-        "findings": findings,
+        **({"locations": list(locations.values())} if summary else {"findings": findings}),
         "source_snippet_policy": SOURCE_SNIPPET_POLICY,
     }
 
@@ -483,9 +492,12 @@ def main(argv=None):
         description="Find likely LLM provider calls in a repository."
     )
     parser.add_argument("root", nargs="?", default=".")
+    parser.add_argument("--summary", action="store_true",
+                        help="Show counts and the first matching line for each file and provider.")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
-    print(json.dumps(find_matches(root), ensure_ascii=False, indent=2))
+    print(json.dumps(find_matches(root, args.summary), ensure_ascii=False,
+                     indent=None if args.summary else 2))
     return 0
 
 
