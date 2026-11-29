@@ -106,7 +106,18 @@ bare salt values and adapter names, so redact event payloads before logging.
 
 Only a `valid` denominator supports a savings or hit-rate claim. Report `ambiguous` and `invalid` ratios as non-decision-grade evidence and fix accounting first.
 
-A `valid` denominator is arithmetic validity, not numerator provenance. For
+A `valid` denominator establishes arithmetic validity only. Check each event's
+`cache_read_observed`: zero is a measurement, while an absent or unusable
+read counter is unknown even when `source_fields` names the raw field.
+The summary counts `cache_read_observed_records`. Its `measured_cache_hit_ratio`
+is null unless every record has a measured read and the denominator is valid.
+`cache_hit_ratio` preserves the historical arithmetic with missing counters
+filled with zero; use the measured field for full-sample reporting.
+On additive surfaces, read tokens alone cannot establish the total. Check
+`input_tokens_observed` to distinguish a measured zero base from a missing one.
+Both ratios describe tokens, not the fraction of requests with hits.
+
+Check numerator provenance as well. For
 vLLM prefill/decode disaggregation, D-reported `cached_tokens` can count KV
 transferred from P rather than P-side APC hits, and absent
 `prompt_tokens_details` is unobserved, not zero; establish provenance per

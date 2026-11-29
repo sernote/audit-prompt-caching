@@ -5,44 +5,17 @@ description: "Use whenever the user mentions cached_tokens=0,total_cached_tokens
 
 # Prompt Cache Audit
 
-Diagnose LLM prompt/prefix cache misses as request-path engineering problems:
-stable reusable prefixes, provider telemetry, cache-aware routing, and entries
-that live long enough to be reused. Caching is worth changing only when the
-prefix is stable, long enough, repeated, measurable, and safe. Do not add cache
-controls, keys, salts, provider pins, routing hints, or broader cache sharing
-until the applicability, telemetry, and trust-boundary checks justify them.
+Audit the path from a rendered LLM request to measured reuse, latency or cost. Check applicability, telemetry and isolation before changing cache controls or routing.
 
 ## When to use
 
-Use this skill for LLM calls where repeated prompt prefixes may affect cost,
-TTFT, prefill latency, or self-hosted KV reuse. Typical triggers:
-
-- `cached_tokens=0`, `cache_read_input_tokens=0`, `cache_write_tokens`, writes without reads, or unclear usage fields; GPT-5.6+ `prompt_cache_options`/`prompt_cache_breakpoint`; or migration from `prompt_cache_retention`.
-- Effort or reasoning changes inside a cached conversation: per-step `reasoning.effort`, GPT-6 `configuration_update`, Claude per-message `output_config.effort`, thinking toggles.
-- Cache hit rate, TTFT, prefill latency, or input-token cost changed; LLM cost or speed regressed around repeated long prompts, shared context, long agents, or tool loops, or a reported hit rate is not trusted.
-- LLM request shape changed where repeated long prompts, TTFT, cached-token telemetry, or LLM cost matter: inspect prompt text, message order, request builders, tools, schemas, `response_format`, provider API surface, model/router settings, agent loops, or context compaction.
-- Long system prompts, tool catalogs, schemas, static documents, few-shot/RAG context, provider cache APIs, or vLLM/SGLang multi-replica KV deployments with KV pressure, tokenizer/chat-template drift, cache salts, or APC benchmarks such as `vllm bench serve`, `prefix_repetition`, and `benchmark_prefix_caching.py`.
+- Use when a reported hit rate is not trusted, writes lack reads, or TTFT, prefill or cost regressed on repeated calls.
+- For LLM request shape changes affecting repeated long prompts, TTFT, cached-token telemetry, or LLM cost, inspect prompt text, message order, request builders, tools, schemas, provider API surface, model/router settings and context compaction.
+- Include reasoning changes mid-conversation, shared documents or tools, KV pressure, tokenizer/chat-template drift, cache salts and APC benchmarks.
 
 ## When not to use
 
-Do not use this skill for:
-- generic prompt writing, prompt-quality editing, or ordinary short prompt edits without repeated-prefix, TTFT, cache telemetry, or LLM cost concern
-- generic RAG design unless repeated context placement/cacheability is part of the task
-- token counting or context-window sizing only
-- response caching only, unless comparing it with prompt prefix caching
-- non-LLM frontend/backend performance or non-inference Kubernetes routing
-- speculative savings claims without usage data or explicitly stated assumptions
-
-Modes: code audit (repository available), advisory (no codebase),
-agent audit (tools, MCP, loops, compaction), and
-deployment audit (vLLM/SGLang, Kubernetes, gateways, replicas).
-
-vLLM audits: image digest/version/SHA, feature presence, effective
-retention/source, KV-group topology/geometry, effective
-scheduler block size (`scheduler_block_size`), hash algorithm, seed compatibility status, and tier
-type. Keep retention/geometry mismatch distinct from cross-process hash mismatch.
-Source/nightly builds use feature detection, not a guessed version
-floor; see `references/vllm.md` for the version × behavior matrices.
+Skip ordinary short prompt edits, generic RAG design, token counting, context sizing, response caching alone and non-LLM performance unless the question concerns reusable LLM prefixes. Require measurements or explicit assumptions for savings.
 
 ## Cache Plane Gate
 
@@ -62,20 +35,13 @@ affected plane in findings.
 
 ## Usage Evidence Contract
 
-Before treating a hit rate as decision-grade, read the normalized event fields
-from `analyze_usage_logs.py --jsonl-normalized`: `schema_version`,
-`source_fields` (raw field behind each canonical value),
-`accounting_semantics` (`inclusive`, `additive`, `ambiguous`),
-`denominator_status`, and `warnings`.
+Inspect `schema_version`, `source_fields`, `cache_read_observed`, `accounting_semantics`, `denominator_status` and `warnings` in `analyze_usage_logs.py --jsonl-normalized`.
 
-- `valid`: the ratio is usable evidence.
-- `ambiguous`: wrapper semantics unresolved or no measured input; call the ratio
-  non-decision-grade and make no savings claim.
-- `invalid`: an adapter invariant is contradicted; fix accounting first.
+- `valid` establishes denominator arithmetic only. Use `measured_cache_hit_ratio` after checking `cache_read_observed_records` against the record count and verifying that the counter measures reuse on the plane in scope.
+- An explicit numeric zero is observed. An absent, null, blank or malformed read counter leaves that request unknown. Report coverage and request the raw provider usage before diagnosing misses or changing routing.
+- `ambiguous` means unresolved semantics or missing input. `invalid` means an adapter invariant failed. Both are non-decision-grade. Aggregates take the worst status.
 
-Aggregates take the worst status (`invalid > ambiguous > valid`).
-Do not build a second normalizer or hand-compute a ratio; extend the
-existing adapter. Paths: `references/observability.md`.
+Do not build a second normalizer. Use the adapter and accounting examples in `references/observability.md`.
 
 Usage/cost coverage starts at I/O, not the parser. Where a reader gets data
 via a call defined elsewhere (import, injected parameter, IPC/native
@@ -91,8 +57,7 @@ Report `applicability`, `evidence_quality`, `prefix_stability`,
 exactly one status of `pass/warning/fail/unknown/not_applicable`.
 Leave every unproven dimension `unknown` instead of dropping it, and
 never aggregate them into a score, rank, or grade. `usage_accounting: pass`
-needs a valid denominator and no `unopened` reader call; `routing_locality: pass` is locality only, not
-rollout approval. See `references/report-template.md`.
+needs a valid denominator, measured reads and no `unopened` reader call. `routing_locality: pass` means locality only. Evaluate rollout approval separately. See `references/report-template.md`.
 
 ## Evidence Boundaries
 
@@ -116,22 +81,13 @@ If a route is rare, short, mostly unique, output/tool-latency dominated, privacy
 
 ## Applicability Gate
 
-Before recommending prompt-cache changes, check:
+Establish the reusable length against the model threshold, exact stability of the rendered prefix, and reuse cadence before expiry or eviction. Check read/write telemetry, input/output tokens, TTFT, route and prompt version. Identify the dominant cost or delay and verify tenant, residency, ZDR and side-channel constraints.
 
-1. **Reusable prefix**: is the static or semi-static prefix above the provider/model threshold, or large enough for self-hosted KV reuse?
-2. **Repeat cadence**: is the same prefix reused often enough before expiry or eviction?
-3. **Exact stability**: are tools, schemas, instructions, examples, media, documents, and early messages byte/token stable across target requests?
-4. **Telemetry**: are cache read/write fields, input/output tokens, TTFT/prefill timing, route/model, and prompt version available?
-5. **Cost shape**: is input prefill cost meaningful, or do output tokens, decode time, and tools dominate?
-6. **Safety boundary**: would broader reuse violate tenant, privacy, data residency, ZDR, or side-channel requirements?
-
-If the gate fails, report why caching is not the right lever yet and recommend measurement, prompt restructuring, routing fixes, or a different optimization.
-
-These gates constrain severity and proposed changes, not recording a source mechanism. An unavailable renderer limits the cache-impact claim: state the proven upstream behavior and the missing downstream link separately.
+If the route cannot benefit, name the limiting factor and what evidence would reopen the decision. Record a proven upstream mechanism even when the renderer is unavailable, and identify the missing downstream link.
 
 ## Language Match Rule
 
-Answer in the user's language by default. Preserve provider/API field names exactly, such as `cached_tokens`, `cache_write_tokens`, `prompt_cache_options`, `prompt_cache_breakpoint`, `configuration_update`, `output_config.effort`, `cache_control`, `cachePoint`, `TTFT`, and `prompt_cache_key`, but explain them in the user's language.
+Answer in the user's language and retain exact provider/API field names.
 
 ## Agent-First Output Contracts
 
@@ -166,34 +122,27 @@ If this skill is explicitly invoked and the user asks only "review", "сдела
 
 ## Use-Case Map
 
-Classify the request before auditing. Deeper artifact matrix: `references/use-cases.md`.
+Choose references by the decision at hand. `references/use-cases.md` maps scenarios to artifacts.
 
-| Scenario | Common triggers | Inspect first |
-|---|---|---|
-| Cost or migration | bill increased, provider comparison, discount not visible | usage logs, billing export, token estimates, provider references |
-| Prompt/code | `cached_tokens=0`, builder changed, schema drift | prompt renderers, SDK calls, tools, `response_format`, serialization |
-| Mechanics/latency | hit did not cut cost/latency, decode dominates | `references/mechanics.md`, TTFT traces, output length, stream timestamps |
-| Deployment | vLLM/SGLang misses, TTFT after scaling | Docker/Kubernetes/Helm/gateway config, engine flags, KV metrics, `references/mechanics.md` |
-| Observability/CI | dashboard, release guardrail, prefix smoke test | `references/observability.md`, traces, snapshots, prefix/tool/schema hashes |
-| Quick triage | low hit rate, high bill, TTL confusion, wrapper ambiguity | `references/operational-playbook.md`, usage fields, rendered request pair |
-
-## Scenario References
-
-Load `references/economics.md` for cost or
-migration, `references/predeploy-checklist.md` for release or incident work,
-`references/agent-tools.md` for agents, MCP, and dynamic tools, and
-`references/rules.json` for anti-pattern rules.
+| Task | Start with |
+|---|---|
+| Quick triage | `references/operational-playbook.md` and one rendered request pair |
+| Cost or migration | `references/economics.md`, usage and billing |
+| Agent or MCP loop | `references/agent-tools.md`, per-step tools and prefix hashes |
+| Latency or routing | `references/mechanics.md`, TTFT and end-to-end timings |
+| Release or incident | `references/predeploy-checklist.md`, effective config and traces |
+| Observability or CI | `references/observability.md`, raw usage and snapshots |
 
 ## Bundled Scripts
 
 Use scripts where deterministic evidence beats prose:
 
-- `scripts/prefix_stability_check.py`: whole-input comparison; `--canonical-json` is opt-in and does not prove explicit breakpoint reuse.
+- `scripts/prefix_stability_check.py`: whole-input comparison by default. For CI, supply `--prefix-bytes N` from a known rendered boundary. A changing suffix then passes and a shorter input is an error. The opt-in `--canonical-json` sorts keys and does not prove explicit breakpoint reuse.
 - `scripts/layout_linter.py`: GPT-5.6/GPT-6 Astra layout and cache-control checks plus AP-15 effort continuity (`configuration_update`, Claude per-message `output_config`); wrappers remain unvalidated and headers are invisible, so the Claude beta header is reported, not verified.
 - `scripts/analyze_usage_logs.py`: normalize JSON/JSONL/CSV usage and `cache_write_tokens`; use `--accounting-mode` only with known wrapper semantics.
 - `scripts/analyze_routing_logs.py`: join normalized decision/outcome JSONL using `references/routing-evidence.md`; preserve missing evidence and separate prediction targets. Not a native-log parser or rollout decision.
 - `scripts/estimate_cache_roi.py`: estimate read/write cost; paid writes require `--cache-write-rate` and `--cache-write-input-price-per-mtok`.
-- `scripts/extract_llm_calls.py`: scan provider/cache/routing/engine signals, including vLLM retention/hash in YAML/Python/Compose, `.sh`, `.service`, and `Makefile`; `.env` is excluded and no runtime probe runs. It is a lexical locator only: snippets are always elided, and it can match comments, dead code, or overridden configuration; it never resolves active/effective values or source precedence. Open each `path:line` and verify the resolved runtime configuration during Deployment Audit; paths remain verbatim.
+- `scripts/extract_llm_calls.py`: start with `--summary` on the relevant directory for counts and first lines per file/provider. Omit it for every matched line and signal. This is a lexical locator only: snippets are always elided. Matches include comments, dead code, or overridden configuration. It never resolves active/effective values or source precedence. Open each relevant `path:line` and verify the resolved runtime configuration. Paths are visible; `.env` is excluded.
 - `scripts/render_audit_report.py`: combine usage/findings with repeatable `--cache-plane`, clinic status flags, and optional `--roi-json`.
 - `scripts/validate_skill_package.py`: validate frontmatter, references, eval JSON, and Python syntax; `scripts/run_trigger_eval.py` summarizes trigger coverage.
 
@@ -229,10 +178,7 @@ If detection is ambiguous, ask which provider/engine.
 4. Map prompt structure in order: tools, schemas, system/developer instructions, examples, static documents, retrieved context, history, user data, volatile values; mark each segment static, semi-static, dynamic, or volatile. Ask for usage logs, rendered payload pairs, traces, or billing only where they confirm a finding, compare prefixes, calculate ROI, or correlate an incident.
 5. Apply the Usage Evidence Contract and measure reads/writes, TTFT/prefill, decode, route/replica, deploy, and agent-step effects; for agents include `prefix_hash`, `tools_count`, hashes, output, streaming, compaction, and routed provider/model.
 6. Apply `references/rules.json`; report evidence type, confidence, impact condition, safe action, fix, validation, and `do_not_do_yet` plus the Clinic Summary.
-7. For vLLM, verify version/SHA and feature surface before retention; audit per-group geometry, `scheduler_block_size`, tier, and hash compatibility, keeping retention/geometry, cross-process hash, and `cache_salt` isolation distinct.
-8. When changing code, verify prefix stability before claiming success.
-
-Bundled fixtures are examples and regression data.
+7. Use the scoped verification below for the proposed change.
 
 ## Audit Playbooks
 
@@ -248,41 +194,18 @@ Start here after provider detection and Freshness Gate:
 - **High hit rate but no savings**: separate input savings from total cost and final latency. Check output-token share, decode time, external tool time, TPM/rate limits, and read/write pricing assumptions.
 - **OpenAI-compatible wrapper ambiguity**: if `base_url`, Azure, OpenRouter, Bedrock, DashScope/Qwen, or another gateway wraps an OpenAI SDK, load the wrapper reference first.
 - **Self-hosted multi-replica miss**: inspect tokenizer/chat-template drift, `max_model_len`, KV pressure/eviction, gateway/service routing, route/replica hit metrics; routing gate: `references/mechanics.md`.
-- **vLLM retention and cross-process hash**: collect image digest/version/SHA,
-  feature presence, effective retention source/value, concrete
-  `SlidingWindowSpec`/`SlidingWindowMLASpec`/`MambaSpec` versus full-attention
-  groups, `scheduler_block_size`, tier type, hash algorithm, and safe seed
-  compatibility status. Apply the release-line matrix; never infer eligibility
-  from an architecture name, and never treat `PYTHONHASHSEED` as isolation.
-- **New provider docs**: compare new provider facts against current code, references, evals, and tests; recommend no change when the project already encodes the behavior.
+- **vLLM retention and cross-process hash**: collect image digest, feature presence, effective retention source, KV-group topology and geometry, scheduler block size, tier type, hash algorithm and seed compatibility status. Separate retention/geometry mismatch from cross-process hash mismatch and tenant isolation. For source builds use feature detection and the matrices in `references/vllm.md`.
+- **New provider docs**: compare the documented change with reachable project behavior.
 
 ## Rule Categories
 
-`references/rules.json` holds the machine-readable AP-1 through AP-15 inventory.
-AP-9b is the isolation/trust boundary; AP-14 is technical hash compatibility
-inside an already authorized sharing group; AP-15 is effort/reasoning
-configuration continuity inside a cached conversation. Priority taxonomy for findings:
-
-| Priority | Category | Examples |
-|---|---|---|
-| P0 | Provider correctness | usage fields, thresholds, cache activation, TTL/retention |
-| P1 | Prefix stability | static-first ordering, no volatile early values, stable tools/schemas, constant or positional effort changes |
-| P2 | Measurement | denominator status, cache ratio, writes vs reads, output share, TTFT |
-| P3 | Architecture | RAG/CAG, plane separation, multi-tenant boundaries, routing locality |
-| P4 | Reporting | file-line findings, before/after layout, ROI assumptions, validation |
+`references/rules.json` defines AP-1 through AP-15. AP-9b covers trust boundaries, AP-14 hash compatibility within an authorized group, and AP-15 effort changes. Prioritize provider correctness, prefix stability, measurement, architecture and reporting in that order.
 
 ## Severity
 
 ### Applicability Before Severity
 
-Assign severity only after the Project Context Gate and Applicability Gate. A real anti-pattern in a cold, sparse, single-run, output-bound, or non-cacheable route is not automatically high severity.
-
-- **Critical**: confirmed metric drop or miss on a large shared prefix, expensive model, high traffic, long agent trajectory, or multi-replica production path.
-- **High**: likely cache killer in a hot path, or evidence shows meaningful cache/cost/TTFT impact but metrics are incomplete.
-- **Medium**: pattern can fragment cache but impact depends on traffic shape.
-- **Low**: defensive cleanup, documentation, or monitoring improvement.
-
-If hotness, prefix length, cadence, or cost impact is unknown, prefer `medium` or `needs validation` and state what would escalate or lower severity.
+Rate confirmed high-impact production regressions critical. Use high for a likely blocker on a hot path, medium for traffic-dependent fragmentation, and low for defensive improvements. If prefix length, cadence or impact is unknown, state what measurement would change severity.
 
 ## Report Format
 
@@ -310,11 +233,4 @@ Recommend a CI/smoke check that fails when the rendered cacheable prefix changes
 
 ## Advisory Questions
 
-With no codebase, ask only what is still missing: provider or engine; cache
-planes in scope; audit type (cost/migration, prompt/code, agent, deployment,
-observability/CI); available artifacts (request code, rendered prompts, usage
-logs, deployment config, dashboards, evals); median/p95 input, static-prefix,
-and output tokens plus agent steps; visible cache usage fields; replica and
-gateway count; tool/schema stability across steps; history handling; whether
-cache keys, salts, or routing hints are per-user or shared by prefix family;
-and what changed before the hit rate or TTFT regressed.
+Ask only for evidence that could change the decision. Start with the provider or engine, the affected path and what changed. Request the smallest relevant artifact: a redacted rendered pair for drift, raw usage for coverage, or per-replica traces for locality.

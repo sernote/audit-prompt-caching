@@ -71,6 +71,9 @@ Report seven dimensions, each with exactly one status of `pass/warning/fail/unkn
 Every dimension defaults to `unknown`. Leave missing evidence visible as `unknown` instead of excluding it, and emit no aggregate score, grade, rank, or traffic-light roll-up across dimensions.
 
 An `ambiguous` or `invalid` usage denominator can never be reported as `usage_accounting: pass`; the renderer rejects that combination, forces `warning`/`fail`, and marks the hit ratio non-decision-grade.
+With a valid denominator and incomplete read telemetry, report measured
+records / reviewed records and leave the full-sample hit ratio unknown.
+The renderer also rejects `pass` in this case.
 
 `routing_locality: pass` proves locality only; it cannot by itself approve a routing-policy rollout. Routing Outcome Gate: `references/mechanics.md`.
 

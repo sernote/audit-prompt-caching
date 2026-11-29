@@ -27,7 +27,7 @@ cd audit-prompt-caching
 Locate potential LLM calls in your project:
 
 ```bash
-python3 audit-prompt-caching/scripts/extract_llm_calls.py path/to/project
+python3 audit-prompt-caching/scripts/extract_llm_calls.py --summary path/to/project
 ```
 
 This is a lexical locator only: snippets are always elided, but paths remain
@@ -59,6 +59,10 @@ python3 audit-prompt-caching/scripts/layout_linter.py \
 Effort examples live in `fixtures/layout/*effort_request.json`. The prefix
 checker compares raw bytes by default so JSON key-order drift remains visible.
 Use `--canonical-json` only when sorted-key normalization is intentional.
+If the renderer exposes the cacheable boundary, pass its UTF-8 byte length
+with `--prefix-bytes N`. Exit 0 confirms that region matches, 1 indicates
+drift within it, and 2 rejects a boundary outside either input. With no
+boundary the command compares both complete payloads.
 It returns exit `1` when the complete inputs differ, including a useful pair
 with a long stable prefix. See the [prefix walkthrough](../examples/first-audit/README.md).
 
@@ -107,8 +111,10 @@ and renderer, resolves wrapper semantics known from external evidence. It
 cannot repair contradictory input: an `invalid` denominator still rejects
 `--usage-accounting pass`.
 
-Provider usage and billing exports remain authoritative. Missing cache fields
-must remain unknown; an explicit zero is a different observation. See
+Use `measured_cache_hit_ratio` for the input-token share across a sample.
+If it is null, inspect `cache_read_observed_records`, `records`, and
+`denominator_status`. A valid denominator with partial read coverage still
+rejects `--usage-accounting pass`. An explicit zero counts as measured. See
 [observability and accounting](../audit-prompt-caching/references/observability.md).
 
 ## Synthetic usage and ROI

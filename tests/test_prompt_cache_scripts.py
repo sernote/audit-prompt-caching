@@ -29,7 +29,9 @@ PLUGIN_EVAL_TRIGGER_TOKEN_BUDGET = 147
 # preserved.
 # Collection lifecycle tracing and the source-mechanism evidence boundary add
 # 490 chars on current main: 26799 -> 27289, or 6700 -> 6823 estimated tokens.
-PLUGIN_EVAL_SKILL_TOKEN_BASELINE = 6823
+# The Fable/Plugin Eval review consolidates repeated applicability, reference
+# selection and vLLM checks: 6823 -> 5526 invoked tokens.
+PLUGIN_EVAL_SKILL_TOKEN_BASELINE = 5526
 # Remeasured corpus after the Claude 5 family / GPT-6 Astra effort-continuity
 # references, AP-15 rule, linter branch, and evals 34-36.
 # Includes executable/eval source, not just references loaded by an agent.
@@ -90,7 +92,9 @@ PLUGIN_EVAL_SKILL_TOKEN_BASELINE = 6823
 # The AP-15 configuration_update text.format repair (layout_linter.py +272,
 # openai.md +127 chars), remeasured as the full corpus on current main:
 # 382361 -> 382760 chars, or 95591 -> 95690 (+99), aggregate estimate.
-PLUGIN_EVAL_DEFERRED_TOKEN_CEILING = 95690
+# Measured across the portable files after adding read coverage, a bounded
+# prefix comparison, grouped locator output and the missing-telemetry eval.
+PLUGIN_EVAL_DEFERRED_TOKEN_CEILING = 97082
 # Future wording changes must remeasure and update this ceiling; include the
 # before/after measurements in the PR description without compressing guidance.
 BASELINE_DESCRIPTION_CHARS = 679
@@ -347,6 +351,56 @@ class PromptCacheScriptsTest(unittest.TestCase):
             output = json.loads(result.stdout.split("\n\n", 1)[0])
             self.assertFalse(output["stable"])
             self.assertIn("byte_offset", output["first_difference"])
+
+    def test_prefix_check_reports_wire_byte_offset_and_raw_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = (Path(tmp) / name for name in ("one", "two"))
+            prefix = '{"z":"é","request_id":"'
+            first.write_text(prefix + 'ñ","a":0}')
+            second.write_text(prefix + 'ò","a":0}')
+            result = run_script("prefix_stability_check.py", "--json", first, second)
+            report = json.loads(result.stdout)
+            self.assertEqual(result.returncode, 1)
+            # ñ and ò share the first byte of their UTF-8 encoding.
+            offset = len(prefix.encode()) + 1
+            self.assertEqual(report["stable_prefix_bytes"], offset)
+            self.assertEqual(report["first_difference"]["byte_offset"], offset)
+            self.assertEqual(report["first_difference"]["near"], "request_id")
+            self.assertTrue(report["first_difference"]["first_char"].startswith("ñ"))
+            self.assertTrue(report["first_difference"]["second_char"].startswith("ò"))
+
+    def test_prefix_check_accepts_only_a_complete_declared_region(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = (Path(tmp) / name for name in ("one", "two"))
+            first.write_bytes(b"policy\r\nquestion A")
+            second.write_bytes(b"policy\r\nquestion B")
+
+            def compare(size):
+                return run_script("prefix_stability_check.py", "--json", "--prefix-bytes", size, first, second)
+
+            matched = compare(8)
+            self.assertEqual(matched.returncode, 0, matched.stderr)
+            self.assertEqual(json.loads(matched.stdout)["stable_prefix_bytes"], 8)
+            second.write_bytes(b"policy\nquestion B")
+            self.assertEqual(compare(8).returncode, 1)
+            second.write_bytes(b"policy")
+            self.assertEqual(compare(8).returncode, 2)
+            self.assertEqual(compare(0).returncode, 2)
+
+    def test_locator_summary_keeps_counts_and_first_locations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "calls.py").write_text("import openai\n" * 40)
+            full = json.loads(run_script("extract_llm_calls.py", tmp).stdout)
+            run = run_script("extract_llm_calls.py", "--summary", tmp)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            compact = json.loads(run.stdout)
+            for field in ("matches", "providers", "files_scanned", "source_snippet_policy"):
+                self.assertEqual(compact[field], full[field])
+            self.assertEqual(compact["locations"], [
+                {"path": "calls.py", "provider": "openai", "first_line": 1, "matches": 40}
+            ])
+            self.assertNotIn("findings", compact)
+            self.assertLess(len(run.stdout), 1024)
 
     def test_prefix_stability_check_can_canonicalize_json_when_requested(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1093,6 +1147,72 @@ class PromptCacheScriptsTest(unittest.TestCase):
         summary = self.usage_summary(record)
         self.assertEqual(summary["denominator_status"], "valid")
         self.assertEqual(summary["cache_hit_ratio"], 0)
+
+    def test_cache_read_coverage_distinguishes_measured_zero_from_unknown(self):
+        analyzer = load_script_module("analyze_usage_logs.py")
+        for details, observed in [
+            ({}, False), ({"cached_tokens": None}, False),
+            ({"cached_tokens": ""}, False), ({"cached_tokens": "unknown"}, False),
+            ({"cached_tokens": False}, False), ({"cached_tokens": 0}, True),
+            ({"cached_tokens": "0"}, True), ({"cached_tokens": 64}, True),
+        ]:
+            with self.subTest(details=details):
+                record = {"provider": "openai", "usage": {
+                    "prompt_tokens": 128, "prompt_tokens_details": details,
+                }}
+                event = analyzer.normalize_event(record, 0)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertIs(event["cache_read_observed"], observed)
+
+    def test_report_qualifies_partial_read_coverage_and_rejects_pass(self):
+        counters = [(4096, {"cached_tokens": 2048}), (4096, {"cached_tokens": 0}), (8192, {})]
+        records = [
+            {"provider": "openai", "usage": {"prompt_tokens": total, "prompt_tokens_details": details}}
+            for total, details in counters
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_usage_log(tmp, records)
+
+            def render(*flags):
+                return run_script("render_audit_report.py", "--usage-log", path, *flags)
+
+            report = json.loads(render("--json").stdout)
+            self.assertEqual(report["usage"]["cache_read_observed_records"], 2)
+            self.assertIsNone(report["usage"]["measured_cache_hit_ratio"])
+            self.assertEqual(report["usage"]["cache_hit_ratio"], 0.125)
+            self.assertEqual(report["usage"]["denominator_status"], "valid")
+            self.assertEqual(report["clinic_summary"]["usage_accounting"], "warning")
+            self.assertNotIn("Observed cache benefit on", report["expected_impact"])
+            self.assertIn("2/3", report["expected_impact"])
+            self.assertIn("Cache hit ratio: unknown", render().stdout)
+            self.assertEqual(render("--usage-accounting", "pass").returncode, 2)
+            self.write_usage_log(tmp, records[:2])
+            observed = json.loads(render("--json", "--usage-accounting", "pass").stdout)
+            self.assertEqual(observed["usage"]["measured_cache_hit_ratio"], 0.25)
+
+    def test_report_on_blank_csv_read_counter_preserves_unknowns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.csv"
+            path.write_text("provider,prompt_tokens,cached_tokens,cache_write_tokens\nopenai,5000,,200\n")
+            result = run_script("render_audit_report.py", "--usage-log", path)
+            summary = json.loads(run_script("analyze_usage_logs.py", path).stdout)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(summary["cache_read_observed_records"], 0)
+        self.assertIsNone(summary["measured_cache_hit_ratio"])
+        self.assertIn("Cache read tokens: unknown", result.stdout)
+        self.assertIn("Cache write/read ratio: unknown", result.stdout)
+        self.assertIn("0/1", result.stdout)
+
+    def test_additive_reads_alone_do_not_establish_a_measured_denominator(self):
+        analyzer = load_script_module("analyze_usage_logs.py")
+        for base, expected in [({}, None), ({"input_tokens": None}, None),
+                               ({"input_tokens": 0}, 1.0), ({"input_tokens": 100}, 0.5)]:
+            with self.subTest(base=base):
+                record = {"provider": "anthropic", "usage": {"cache_read_input_tokens": 100, **base}}
+                summary = analyzer.summarize([record])
+                self.assertEqual(summary["cache_read_observed_records"], 1)
+                self.assertEqual(summary["measured_cache_hit_ratio"], expected)
 
     def test_analyze_usage_logs_reads_qwen_responses_mixed_details_once(self):
         # qwen.md: DashScope Responses usage may expose both details objects.
@@ -7233,7 +7353,7 @@ class PromptCacheScriptsTest(unittest.TestCase):
     def test_skill_stays_within_invoked_token_baseline(self):
         self.assertEqual(
             PLUGIN_EVAL_SKILL_TOKEN_BASELINE,
-            6823,
+            5526,
             "the whole-skill baseline must equal the measured content ceiling",
         )
         self.assertLessEqual(

@@ -71,16 +71,16 @@ BEDROCK_USAGE_FIELDS = (
 )
 
 
-def number(value):
+def numeric_value(value):
     if value in (None, "") or isinstance(value, bool):
-        return 0
+        return None
+    if isinstance(value, int):
+        return value
     try:
         parsed = float(value)
     except (TypeError, ValueError, OverflowError):
-        return 0
-    if not math.isfinite(parsed):
-        return 0
-    return int(parsed)
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def walk(value, prefix=()):
@@ -103,22 +103,22 @@ def extracted_value(value, names, prefix):
     if isinstance(value, dict):
         for name in names:
             if name in value:
-                return number(value[name]), dot_path(prefix, name)
-    return 0, None
+                return numeric_value(value[name]), dot_path(prefix, name)
+    return None, None
 
 
 def first_number(record, names):
     """Return the first nonzero alias, keeping the first present alias as evidence."""
-    present_path = None
+    first_present = (None, None)
     for obj, prefix in walk(record):
         for name in names:
             if name in obj:
-                found = number(obj[name])
+                found = numeric_value(obj[name])
                 if found:
                     return found, dot_path(prefix, name)
-                if present_path is None:
-                    present_path = dot_path(prefix, name)
-    return 0, present_path
+                if first_present[1] is None or (first_present[0] is None and found == 0):
+                    first_present = found, dot_path(prefix, name)
+    return first_present
 
 
 def blank_source_fields():
@@ -132,9 +132,17 @@ def extraction(**extracted):
         raise ValueError(f"non-canonical usage fields: {', '.join(sorted(unknown))}")
     row = {field: 0 for field in CANONICAL_USAGE_FIELDS}
     source_fields = blank_source_fields()
+    row["input_tokens_observed"] = False
+    observed_reads = []
     for field, (value, path) in extracted.items():
-        row[field] = value
+        row[field] = int(value) if value is not None else 0
         source_fields[field] = path
+        measured = value is not None and value >= 0 and value == row[field]
+        if field == "input_tokens":
+            row["input_tokens_observed"] = measured
+        elif field in ("cached_tokens", "cache_read_input_tokens") and path is not None:
+            observed_reads.append(measured)
+    row["cache_read_observed"] = bool(observed_reads) and all(observed_reads)
     return row, source_fields
 
 
@@ -601,7 +609,7 @@ def inclusive_violations(row):
 def denominator_status(row, semantics, total_input_tokens):
     if semantics == "inclusive" and inclusive_violations(row):
         return "invalid"
-    if semantics == "ambiguous":
+    if semantics == "ambiguous" or not row["input_tokens_observed"]:
         return "ambiguous"
     if total_input_tokens <= 0:
         return "ambiguous"
@@ -784,6 +792,13 @@ def summarize(records, accounting_mode=None):
     )
     benefit, total_input = totals["cache_benefit_tokens"], totals["total_input_tokens"]
     totals["cache_hit_ratio"] = ratio(benefit, total_input, 0)
+    observed = sum(row["cache_read_observed"] for row in normalized)
+    totals["cache_read_observed_records"] = observed
+    totals["measured_cache_hit_ratio"] = (
+        totals["cache_hit_ratio"]
+        if observed == len(normalized) and totals["denominator_status"] == "valid"
+        else None
+    )
     totals["cache_write_read_ratio"] = ratio(totals["cache_write_total_tokens"], benefit)
     totals["output_share"] = ratio(
         totals["output_tokens"], total_input + totals["output_tokens"], 0

@@ -90,6 +90,11 @@ For Interactions, inspect `total_input_tokens` / `totalInputTokens`, `total_cach
 
 For OpenAI-compatible routes, check whether `usage.prompt_tokens_details.cached_tokens` is exposed.
 
+If a Generate Content export omits `cachedContentTokenCount`, compare the raw
+response with the SDK or exporter's handling of absent values. Only count a
+zero when that path establishes one. The API reference defines the token count
+but gives no omission rule for this field. [GenerateContentResponse usage metadata](https://aistudio.google.com/api-reference/generate-content#Resource:GenerateContentResponse)
+
 If `cached` is zero for repeated large contexts:
 - request is below current minimum token count for the model/API surface
 - shared content is not at the beginning

@@ -13,6 +13,8 @@
   "denominator_status": "valid",
   "accounting_semantics": "inclusive",
   "cache_hit_ratio": 0.5962,
+  "cache_read_observed_records": 3,
+  "measured_cache_hit_ratio": 0.5962,
   "cache_write_read_ratio": 0.0,
   "output_share": 0.0717
 }

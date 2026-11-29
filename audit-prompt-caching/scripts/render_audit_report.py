@@ -44,8 +44,13 @@ def canonical_cache_planes(planes):
     return [plane for plane in CACHE_PLANES if plane in selected]
 
 
-def resolve_usage_accounting(status, denominator_status):
+def resolve_usage_accounting(status, usage):
     """Derive usage_accounting from the measured usage denominator status."""
+    denominator_status = usage["denominator_status"]
+    if denominator_status == "valid" and usage["measured_cache_hit_ratio"] is None:
+        if status == "pass":
+            raise ValueError("usage_accounting cannot be pass with incomplete cache read telemetry")
+        return "warning" if status == DEFAULT_CLINIC_STATUS else status
     if denominator_status not in NON_DECISION_GRADE_DENOMINATORS:
         return status
     if status == "pass":
@@ -63,7 +68,7 @@ def build_clinic_summary(args, usage):
         dimension: getattr(args, dimension) for dimension in CLINIC_DIMENSIONS
     }
     summary["usage_accounting"] = resolve_usage_accounting(
-        summary["usage_accounting"], usage.get("denominator_status")
+        summary["usage_accounting"], usage
     )
     return summary
 
@@ -218,6 +223,12 @@ def build_report(args):
 
 def denominator_caveat(usage):
     status = usage.get("denominator_status")
+    if status == "valid" and usage["measured_cache_hit_ratio"] is None:
+        return (
+            f"Cache reads were measured for {usage['cache_read_observed_records']}/{usage['records']} "
+            "records. Check raw usage and the provider/SDK's handling of omitted fields "
+            "before estimating the full-sample hit ratio or savings."
+        )
     if status not in NON_DECISION_GRADE_DENOMINATORS:
         return None
     return (
@@ -231,6 +242,8 @@ def qualified_cost_assessment(report):
     """Inline-qualify cost claims whose usage denominator is not decision-grade."""
     status = report["usage"].get("denominator_status")
     assessment = report["cost_assessment"]
+    if status == "valid" and report["roi"] and report["usage"]["measured_cache_hit_ratio"] is None:
+        return f"{assessment} (priced scenario only; incomplete cache read telemetry)"
     if status not in NON_DECISION_GRADE_DENOMINATORS:
         return assessment
     return (
@@ -243,6 +256,8 @@ def rendered_cache_hit_ratio(usage):
     status = usage.get("denominator_status")
     if status in NON_DECISION_GRADE_DENOMINATORS:
         return f"{ratio} (non-decision-grade; denominator {status})"
+    if usage["measured_cache_hit_ratio"] is None:
+        return "unknown (incomplete cache read telemetry)"
     return str(ratio)
 
 
@@ -285,6 +300,12 @@ def expected_impact(usage, roi=None):
 def render_markdown(report):
     usage = report["usage"]
     cost_assessment_line = qualified_cost_assessment(report)
+    read_tokens = usage["cache_benefit_tokens"]
+    write_read_ratio = usage["cache_write_read_ratio"]
+    observed = usage["cache_read_observed_records"]
+    if observed < usage["records"]:
+        read_tokens = f"unknown (read counters measured on {observed}/{usage['records']} records)"
+        write_read_ratio = "unknown (incomplete cache read telemetry)"
     lines = [
         "# Prompt Cache Audit",
         "",
@@ -294,9 +315,9 @@ def render_markdown(report):
         f"- Engine/API surface: {report['engine']}",
         f"- Records reviewed: {usage['records']}",
         f"- Cache hit ratio: {rendered_cache_hit_ratio(usage)}",
-        f"- Cache read tokens: {usage['cache_benefit_tokens']}",
+        f"- Cache read tokens: {read_tokens}",
         f"- Cache write tokens: {usage['cache_write_total_tokens']}",
-        f"- Cache write/read ratio: {usage['cache_write_read_ratio']}",
+        f"- Cache write/read ratio: {write_read_ratio}",
         f"- Output share: {usage['output_share']}",
         f"- Cost impact: {cost_assessment_line}",
         f"- Measurement change: {report['measurement_change']}",

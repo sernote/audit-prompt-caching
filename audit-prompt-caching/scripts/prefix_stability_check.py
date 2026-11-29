@@ -4,19 +4,20 @@
 import argparse
 import difflib
 import json
+import re
 import sys
 from pathlib import Path
 
 
 def load_payload(path, canonical_json=False):
-    text = Path(path).read_text()
+    payload = Path(path).read_bytes()
     if not canonical_json:
-        return text
+        return payload
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return text
-    return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
+        data = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return payload
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2).encode()
 
 
 def first_difference(a, b):
@@ -29,27 +30,29 @@ def first_difference(a, b):
     return None
 
 
-def json_pointer_for_difference(path, byte_index):
+def nearby_json_key(payload, byte_index):
+    """Find the nearest preceding key in the representation actually compared."""
     try:
-        data = json.loads(Path(path).read_text())
-    except json.JSONDecodeError:
+        json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return ""
-    canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
-    decoder = json.JSONDecoder()
+    nearest = None
+    for match in re.finditer(rb'"(?:[^"\\]|\\.)*"(\s*:)?', payload):
+        if match.start() > byte_index:
+            break
+        if match.group(1):
+            nearest = payload[match.start():match.start(1)]
+    return json.loads(nearest) if nearest else ""
 
-    # Lightweight breadcrumb: find the nearest preceding JSON key in the
-    # canonical text. This is enough to orient a prompt-cache audit finding.
-    prefix = canonical[:byte_index]
-    matches = list(reversed(prefix.split('"')))
-    for idx in range(1, len(matches), 2):
-        candidate = matches[idx]
-        if candidate and candidate not in "{}[],: ":
-            return candidate
-    try:
-        decoder.raw_decode(canonical)
-    except json.JSONDecodeError:
+
+def difference_preview(payload, offset):
+    if offset >= len(payload):
         return ""
-    return ""
+    # A UTF-8 character can share one or more leading bytes with its replacement.
+    start = offset
+    while start > max(0, offset - 3) and payload[start] & 0xC0 == 0x80:
+        start -= 1
+    return payload[start:start + 160].decode(errors="replace")[:40]
 
 
 def unified_context(a, b, names):
@@ -76,35 +79,44 @@ def main(argv=None):
         action="store_true",
         help="Emit JSON only. Default is a human-readable report.",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--canonical-json",
         action="store_true",
         help="Parse JSON and compare sorted-key canonical form instead of raw bytes.",
     )
+    mode.add_argument("--prefix-bytes", type=int, metavar="N",
+                      help="Compare exactly the first N raw bytes of both rendered inputs.")
     args = parser.parse_args(argv)
 
-    first_text = load_payload(args.first, args.canonical_json)
-    second_text = load_payload(args.second, args.canonical_json)
-    index = first_difference(first_text, second_text)
+    first = load_payload(args.first, args.canonical_json)
+    second = load_payload(args.second, args.canonical_json)
+    full_first = first
+    if args.prefix_bytes is not None:
+        if not 0 < args.prefix_bytes <= min(len(first), len(second)):
+            parser.error("--prefix-bytes must be positive and fit both inputs")
+        first = first[:args.prefix_bytes]
+        second = second[:args.prefix_bytes]
+    index = first_difference(first, second)
 
     if index is None:
         report = {
             "stable": True,
-            "stable_prefix_bytes": len(first_text.encode()),
+            "stable_prefix_bytes": len(first),
             "first_difference": None,
         }
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    location = json_pointer_for_difference(args.first, index)
+    location = nearby_json_key(full_first, index)
     report = {
         "stable": False,
-        "stable_prefix_bytes": len(first_text[:index].encode()),
+        "stable_prefix_bytes": index,
         "first_difference": {
             "byte_offset": index,
             "near": location,
-            "first_char": first_text[index : index + 40],
-            "second_char": second_text[index : index + 40],
+            "first_char": difference_preview(first, index),
+            "second_char": difference_preview(second, index),
         },
     }
 
@@ -113,7 +125,9 @@ def main(argv=None):
     else:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         print()
-        print(unified_context(first_text, second_text, (args.first, args.second)))
+        print(unified_context(
+            first.decode(errors="replace"), second.decode(errors="replace"), (args.first, args.second)
+        ))
     return 1
 
 
