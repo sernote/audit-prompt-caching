@@ -4349,14 +4349,16 @@ class PromptCacheScriptsTest(unittest.TestCase):
         self.assertEqual(output["findings"][0]["rule_id"], "AP-1")
         self.assertIn("input contains", output["findings"][0]["evidence"])
 
-    def test_layout_linter_skips_gpt62_responses_root_instructions_for_ap1(self):
-        # OpenAI prompt-caching guide (GPT-6.2 changelog, Nov 17, 2026): exact
-        # GPT-6.2 Sol/Astra append Responses top-level `instructions` after
+    def test_layout_linter_skips_gpt62_onward_responses_root_instructions_for_ap1(self):
+        # OpenAI prompt-caching guide (GPT-6.2 changelog, Nov 17, 2026): models
+        # starting with GPT-6.2 append Responses top-level `instructions` after
         # `input`, beyond eligible cache breakpoints, so only `input` is the
-        # AP-1 prefix. A stable-looking suffix must not hide input volatility.
+        # AP-1 prefix for the exact verified IDs below (GPT-6.3 Astra per its
+        # model page and changelog, observed Dec 13, 2026), whatever the root
+        # instructions say. A stable-looking suffix must not hide input volatility.
         stable = "Stable reusable policy. Classify the supplied document."
         volatile = "Today is 2026-11-18. request_id=req_gpt62"
-        for model in ("gpt-6.2-sol", "gpt-6.2-astra"):
+        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
             for label, reusable, dynamic in (
                 (
                     "input[0]",
@@ -4387,10 +4389,12 @@ class PromptCacheScriptsTest(unittest.TestCase):
                             self.assertEqual(findings, [])
                             self.assertIn("AP-1", output["clean_checks"])
 
-    def test_layout_linter_keeps_root_instructions_first_outside_gpt62_responses(self):
-        # Only exact direct GPT-6.2 Sol/Astra IDs on an unambiguous Responses
-        # surface drop root instructions from AP-1; other IDs, aliases,
-        # snapshots, Chat, ambiguous, and missing surfaces keep them first.
+    def test_layout_linter_keeps_root_instructions_first_outside_gpt62_onward_responses(self):
+        # Only exact direct GPT-6.2 Sol/Astra and GPT-6.3 Astra IDs on an
+        # unambiguous Responses surface drop root instructions from AP-1; other
+        # or unverified IDs (including healthcare configurations), case variants,
+        # proxy prefixes, snapshots, Chat, ambiguous, and missing surfaces keep
+        # them first.
         stable = [{"role": "developer", "content": "Stable reusable policy."}]
         cases = {
             model: {"model": model, "input": stable}
@@ -4398,14 +4402,20 @@ class PromptCacheScriptsTest(unittest.TestCase):
                 "gpt-6.1-sol",
                 "gpt-6.2",
                 "gpt-6.3-sol",
+                "gpt-6.3",
+                "gpt-6.3-astra-healthcare",
                 "gpt-6.2-sol-2026-11-17",
+                "gpt-6.3-astra-2026-12-10",
                 "openai/gpt-6.2-sol",
                 "openai.gpt-6.2-astra",
+                "openai/gpt-6.3-astra",
+                "openai.gpt-6.3-astra",
                 "GPT-6.2-SOL",
+                "GPT-6.3-ASTRA",
                 "custom-alias",
             )
         }
-        for model in ("gpt-6.2-sol", "gpt-6.2-astra"):
+        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
             cases[f"{model} chat"] = {"model": model, "messages": stable}
             cases[f"{model} ambiguous"] = {"model": model, "messages": stable, "input": stable}
             cases[f"{model} missing surface"] = {"model": model}

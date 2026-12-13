@@ -42,9 +42,9 @@ STABLE_HINT_RE = re.compile(
 GPT56_MODELS = {"gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"}
 GPT6_MODELS = {"gpt-6", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"}
 EXPLICIT_CACHE_MODELS = GPT56_MODELS | GPT6_MODELS
-# Exact direct IDs that append Responses root `instructions` after `input`,
-# beyond eligible cache breakpoints; AP-1 skips them. Verify docs to extend.
-INSTRUCTIONS_AFTER_INPUT_MODELS = {"gpt-6.2-sol", "gpt-6.2-astra"}
+# Exact direct Responses IDs with root `instructions` after `input`, past
+# cache breakpoints; AP-1 skips them. Verify docs to extend.
+INSTRUCTIONS_AFTER_INPUT_MODELS = {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"}
 # Direct OpenAI models documented for the positional `configuration_update`
 # input item (standard, single-agent mode only). Verify current docs.
 CONFIGURATION_UPDATE_MODELS = GPT6_MODELS
