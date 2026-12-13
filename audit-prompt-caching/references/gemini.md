@@ -84,7 +84,7 @@ cached = getattr(usage, "cached_content_token_count", None)
 prompt = getattr(usage, "prompt_token_count", None)
 ```
 
-SDK naming can differ. Also check camelCase forms such as `cachedContentTokenCount` if the SDK returns dict-like metadata. Do not substitute Generate Content's `promptTokenCount` / `candidatesTokenCount` for Interactions' `totalInputTokens` / `totalOutputTokens`.
+Also check camelCase (`cachedContentTokenCount`) in dict-like SDK metadata. Never substitute Generate Content's `promptTokenCount`/`candidatesTokenCount` for Interactions' `totalInputTokens`/`totalOutputTokens`.
 
 For Interactions, inspect `total_input_tokens` / `totalInputTokens`, `total_cached_tokens` / `totalCachedTokens`, `total_output_tokens` / `totalOutputTokens`, and `previous_interaction_id` rather than looking only for explicit-cache fields.
 

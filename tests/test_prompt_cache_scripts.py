@@ -1718,6 +1718,183 @@ class PromptCacheScriptsTest(unittest.TestCase):
         )
         self.assertEqual(event["denominator_status"], "valid")
 
+    def test_analyze_usage_logs_adds_gemini_generate_content_thought_tokens(self):
+        # GenerateContentResponse.usageMetadata reports candidatesTokenCount and
+        # thoughtsTokenCount as disjoint addends of totalTokenCount; both bill
+        # as output. A derived sum has no single raw path, so provenance is null.
+        record = {
+            "provider": "gemini",
+            "model": "gemini-3-flash-preview",
+            "usageMetadata": {
+                "promptTokenCount": 20000,
+                "cachedContentTokenCount": 18000,
+                "candidatesTokenCount": 500,
+                "thoughtsTokenCount": 8000,
+                "totalTokenCount": 28500,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "thoughts.jsonl"
+            log_path.write_text(json.dumps(record))
+            result = run_script("analyze_usage_logs.py", log_path)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["output_tokens"], 8500)
+        self.assertEqual(summary["output_share"], 0.2982)
+        self.assertEqual(summary["total_input_tokens"], 20000)
+        self.assertEqual(summary["measured_cache_hit_ratio"], 0.9)
+        self.assertEqual(summary["denominator_status"], "valid")
+
+        event = self.normalized_event(record)
+        self.assertEqual(event["output_tokens"], 8500)
+        self.assertNotIn("usage_shape", event)
+        self.assertEqual(
+            event["source_fields"],
+            {
+                "input_tokens": "usageMetadata.promptTokenCount",
+                "cached_tokens": "usageMetadata.cachedContentTokenCount",
+                "cache_read_input_tokens": None,
+                "cache_creation_input_tokens": None,
+                "cache_write_tokens": None,
+                "output_tokens": None,
+            },
+        )
+
+    def test_analyze_usage_logs_counts_repeated_gemini_aliases_once(self):
+        # The established alias rule reads snake_case first, so a differing
+        # camelCase duplicate is ignored and each count is added once.
+        for name, camel_offset in (("equal duplicates", 0), ("differing duplicates", 1)):
+            with self.subTest(name):
+                event = self.normalized_event(
+                    {
+                        "provider": "gemini",
+                        "usage_metadata": {
+                            "prompt_token_count": 1200,
+                            "cached_content_token_count": 1050,
+                            "tool_use_prompt_token_count": 300,
+                            "candidatesTokenCount": 30 + camel_offset,
+                            "candidates_token_count": 30,
+                            "thoughtsTokenCount": 170 + camel_offset,
+                            "thoughts_token_count": 170,
+                            "total_token_count": 1700,
+                        },
+                    }
+                )
+
+                self.assertEqual(event["output_tokens"], 200)
+                self.assertEqual(event["input_tokens"], 1200)
+                self.assertEqual(event["cached_tokens"], 1050)
+                self.assertIsNone(event["source_fields"]["output_tokens"])
+                self.assertEqual(
+                    event["source_fields"]["input_tokens"],
+                    "usage_metadata.prompt_token_count",
+                )
+                self.assertEqual(event["denominator_status"], "valid")
+
+    def test_analyze_usage_logs_guards_gemini_thought_output_operands(self):
+        candidates = "usageMetadata.candidatesTokenCount"
+        snake = "usage_metadata.candidates_token_count"
+        cases = (
+            ("snake pair", {"candidates_token_count": 500, "thoughts_token_count": 8000}, 8500, None),
+            ("decimal strings", {"candidatesTokenCount": "500", "thoughtsTokenCount": "8000.0"}, 8500, None),
+            ("large whole floats", {"candidatesTokenCount": 1e308, "thoughtsTokenCount": 1e308}, 2 * int(1e308), None),
+            ("zero thoughts", {"candidatesTokenCount": 500, "thoughtsTokenCount": 0}, 500, None),
+            ("zero candidates", {"candidatesTokenCount": 0, "thoughtsTokenCount": 8000}, 8000, None),
+            ("absent thoughts", {"candidatesTokenCount": 500}, 500, candidates),
+            ("absent snake thoughts", {"candidates_token_count": 500}, 500, snake),
+            ("absent candidates", {"thoughtsTokenCount": 8000}, 0, None),
+            ("fractional thoughts", {"candidatesTokenCount": 500, "thoughtsTokenCount": 2.5}, 500, candidates),
+            ("negative thoughts", {"candidatesTokenCount": 500, "thoughtsTokenCount": -1}, 500, candidates),
+            ("null thoughts", {"candidatesTokenCount": 500, "thoughtsTokenCount": None}, 500, candidates),
+            ("boolean thoughts", {"candidatesTokenCount": 500, "thoughtsTokenCount": True}, 500, candidates),
+            ("text thoughts", {"candidatesTokenCount": 500, "thoughtsTokenCount": "many"}, 500, candidates),
+            ("negative candidates", {"candidatesTokenCount": -1, "thoughtsTokenCount": 8000}, 0, candidates),
+            ("fractional candidates", {"candidatesTokenCount": 2.5, "thoughtsTokenCount": 8000}, 0, candidates),
+            ("null candidates", {"candidatesTokenCount": None, "thoughtsTokenCount": 8000}, 0, candidates),
+            ("boolean candidates", {"candidatesTokenCount": False, "thoughtsTokenCount": 8000}, 0, candidates),
+            ("negative candidates, no thoughts", {"candidatesTokenCount": -5}, 0, candidates),
+            ("fractional candidates, no thoughts", {"candidatesTokenCount": 2.5}, 0, candidates),
+        )
+        for name, counts, output, path in cases:
+            with self.subTest(name):
+                if any("_" in key for key in counts):
+                    envelope, prompt = "usage_metadata", "prompt_token_count"
+                else:
+                    envelope, prompt = "usageMetadata", "promptTokenCount"
+                event = self.normalized_event(
+                    {"provider": "gemini", envelope: {prompt: 20000, **counts}}
+                )
+                self.assertEqual(event["provider"], "gemini")
+                self.assertEqual(event["accounting_semantics"], "inclusive")
+                self.assertEqual(event["output_tokens"], output)
+                self.assertEqual(event["source_fields"]["output_tokens"], path)
+
+    def test_analyze_usage_logs_reads_gemini_thoughts_from_selected_envelope_only(self):
+        for extra in (
+            {"usage": {"thoughtsTokenCount": 8000}},
+            {"thoughtsTokenCount": 8000},
+        ):
+            with self.subTest(extra=extra):
+                event = self.normalized_event(
+                    {
+                        "provider": "gemini",
+                        "usageMetadata": {
+                            "promptTokenCount": 20000,
+                            "cachedContentTokenCount": 18000,
+                            "candidatesTokenCount": 500,
+                        },
+                        **extra,
+                    }
+                )
+                self.assertEqual(event["output_tokens"], 500)
+                self.assertEqual(
+                    event["source_fields"]["output_tokens"],
+                    "usageMetadata.candidatesTokenCount",
+                )
+
+    def test_analyze_usage_logs_does_not_detect_gemini_from_thoughts_alone(self):
+        for record in (
+            {"usageMetadata": {"thoughtsTokenCount": 8000}},
+            {"provider": "gemini", "usageMetadata": {"thoughtsTokenCount": 8000}},
+        ):
+            with self.subTest(record=record):
+                event = self.normalized_event(record)
+                self.assertEqual(event["accounting_semantics"], "ambiguous")
+                self.assertEqual(event["output_tokens"], 0)
+                self.assertIsNone(event["source_fields"]["output_tokens"])
+
+    def test_analyze_usage_logs_keeps_gemini_interactions_output_unchanged(self):
+        for key, names in (
+            ("total_usage", ("total_input_tokens", "total_cached_tokens", "total_output_tokens", "total_thought_tokens")),
+            ("totalUsage", ("totalInputTokens", "totalCachedTokens", "totalOutputTokens", "totalThoughtTokens")),
+        ):
+            with self.subTest(key=key):
+                event = self.normalized_event(
+                    {
+                        "provider": "gemini",
+                        "metadata": {
+                            key: dict(zip(names, (20000, 18000, 500, 8000)))
+                        },
+                    }
+                )
+                prefix = f"metadata.{key}."
+                self.assertEqual(event["output_tokens"], 500)
+                self.assertEqual(event["input_tokens"], 20000)
+                self.assertEqual(event["cached_tokens"], 18000)
+                self.assertEqual(
+                    event["source_fields"],
+                    {
+                        "input_tokens": prefix + names[0],
+                        "cached_tokens": prefix + names[1],
+                        "cache_read_input_tokens": None,
+                        "cache_creation_input_tokens": None,
+                        "cache_write_tokens": None,
+                        "output_tokens": prefix + names[2],
+                    },
+                )
+                self.assertEqual(event["denominator_status"], "valid")
+
     def test_analyze_usage_logs_reports_nested_wrapper_provenance(self):
         record = {
             "provider": "openrouter",
