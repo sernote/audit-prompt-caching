@@ -40,8 +40,8 @@ Important current behaviors to verify:
 
 Direct GPT-5.6 models add paid writes and optional explicit cache boundaries:
 
-- `prompt_cache_options.mode`: `implicit` (default) or `explicit`; `ttl` is the request default, `"30m"`. Request-level `ttl: "12h"` is guide-only: unresolved, linter-flagged.
-- Supported content blocks take `"prompt_cache_breakpoint": {"mode": "explicit"}`; Responses may add `"ttl": "30m"|"12h"` (else inherited). 12h has a higher write rate; don't price all writes by `cache_policy.ttl`. Chat marker `ttl`/per-response write split are unconfirmed; no server acceptance observed. Implicit also uses the latest message; explicit writes only marked prefixes (none disables caching: valid, but linter flags it).
+- `prompt_cache_options` defaults to `mode: "implicit"` and `ttl: "30m"`. `explicit` mode needs markers. Responses create accepts `ttl: "12h"`. Chat request TTL is `"30m"` only.
+- A `prompt_cache_breakpoint` with `{"mode": "explicit"}` inherits TTL. Responses permits overrides. Chat marker TTL is unconfirmed. Optional `usage.input_tokens_details.cache_write_tokens_details` splits `cache_write_tokens` into `ttl_30m_tokens` and higher-rate `ttl_12h_tokens`.
 - **`prompt_cache_key` is optional on GPT-5.6+.** Use it for separate customer/user accounting or hit-probing isolation. OpenAI routes automatically; diagnose low `cached_tokens` from prefix, breakpoint, region, and cadence first. The 15 requests-per-minute key guidance is for earlier models.
 - **Implicit mode can reuse earlier message boundaries.** The guide checks the implicit point, up to 20 earlier eligible message endings, and the initial developer-message block. Explicit-only mode checks marked points. A volatile suffix can still cause low-value writes; measure before switching modes.
 - Each request creates at most four writes; implicit mode consumes one slot. The cache guide says the first 2 and latest 50 explicit markers are read candidates, while create references mention 80. Check the target API before relying on a lookback count.

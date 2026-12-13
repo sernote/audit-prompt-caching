@@ -311,12 +311,13 @@ def lint_gpt56_cache_policy(payload):
                     "set mode to implicit or explicit",
                 )
             )
-        if ttl != "30m":
+        ttls = ("30m", "12h") if surface == "responses" else ("30m",)
+        if ttl not in ttls:
             findings.append(
                 cache_issue(
-                    "prompt_cache_options.ttl must be 30m",
+                    f"{'Chat ' if surface == 'chat' else ''}prompt_cache_options.ttl must be {' or '.join(ttls)}",
                     "prompt_cache_options.ttl",
-                    "set ttl to 30m for this GPT-5.6 contract snapshot",
+                    f"set ttl to {' or '.join(ttls)} for this GPT-5.6 contract snapshot",
                 )
             )
 
