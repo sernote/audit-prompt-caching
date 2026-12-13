@@ -2,11 +2,10 @@
 """Lint JSON LLM request payloads for prompt-cache layout anti-patterns.
 
 Covers volatile prefixes, tool/schema drift, GPT-5.6/GPT-6 cache controls
-(AP-11), and mid-conversation effort continuity (AP-15): OpenAI
-`configuration_update` items and Claude per-message `output_config.effort`,
-including fixed effort under Sonnet 5.5 `between_tools`/Haiku 5.5 `disabled`.
-Request headers are not visible in a payload, so the Claude beta header is
-reported as a requirement rather than validated.
+(AP-11), and effort continuity (AP-15): OpenAI `configuration_update` and
+Claude per-message `output_config.effort`, including Sonnet 5.5
+`between_tools`/Haiku 5.5 `disabled` fixed effort. Claude's beta header is not
+in payloads, so it is reported, not validated.
 """
 
 import argparse
@@ -45,9 +44,11 @@ EXPLICIT_CACHE_MODELS = GPT56_MODELS | GPT6_MODELS
 # Exact direct IDs that append Responses root `instructions` after `input`,
 # beyond eligible cache breakpoints; AP-1 skips them. Verify docs to extend.
 INSTRUCTIONS_AFTER_INPUT_MODELS = {"gpt-6.2-sol", "gpt-6.2-astra"}
-# Direct OpenAI models documented for the positional `configuration_update`
-# input item (standard, single-agent mode only). Verify current docs.
+# Direct IDs documented for the positional `configuration_update` input item
+# (standard single-agent only); docs cover GPT-6+, so other IDs are unknown
+# unless direct pre-GPT-6 (rejected). Verify current docs.
 CONFIGURATION_UPDATE_MODELS = GPT6_MODELS
+PRE_GPT6_RE = re.compile(r"(gpt-[1-5](\.\d+)?o?|o[1-9])(-[a-z0-9]+)*")
 # Claude models documented for per-message `output_config.effort` inside a
 # `role: "system"` message (beta). Verify current docs before extending.
 PER_MESSAGE_EFFORT_MODELS = {
@@ -426,7 +427,6 @@ def lint_openai_configuration_updates(payload, policy):
     items = payload.get("input")
     if not isinstance(items, list):
         return findings
-    model = payload.get("model")
     reasoning = payload.get("reasoning")
     mode = reasoning.get("mode") if isinstance(reasoning, dict) else None
     for index, item in enumerate(items):
@@ -434,14 +434,12 @@ def lint_openai_configuration_updates(payload, policy):
             continue
         path = f"$.input[{index}]"
         policy["per_message_effort_items"] += 1
-        if model not in CONFIGURATION_UPDATE_MODELS:
+        if policy["per_message_effort_supported"] is False:
             findings.append(
                 effort_issue(
-                    "configuration_update is documented only for GPT-6 models; "
-                    "other models keep effort in the request-level reasoning field",
+                    "configuration_update is documented only for GPT-6 and later",
                     path,
-                    "remove the item or move the route to a GPT-6 model before "
-                    "relying on cache-preserving effort changes",
+                    "remove the item or move the route to a GPT-6+ model",
                 )
             )
         if mode == "pro":
@@ -540,8 +538,10 @@ def lint_effort_continuity(payload):
         "valid": None,
     }
     if provider == "openai":
+        model = payload.get("model")
         policy["per_message_effort_supported"] = (
-            payload.get("model") in CONFIGURATION_UPDATE_MODELS
+            True if model in CONFIGURATION_UPDATE_MODELS
+            else False if PRE_GPT6_RE.fullmatch(str(model)) else None
         )
         findings = lint_openai_configuration_updates(payload, policy)
     elif provider == "anthropic":
@@ -561,8 +561,8 @@ def lint_effort_continuity(payload):
     else:
         return policy, []
     if policy["per_message_effort_items"]:
-        policy["validated"] = True
-        policy["valid"] = not findings
+        policy["valid"] = False if findings else policy["per_message_effort_supported"]
+        policy["validated"] = policy["valid"] is not None
     return policy, findings
 
 

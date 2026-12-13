@@ -4425,7 +4425,8 @@ class PromptCacheScriptsTest(unittest.TestCase):
     def test_layout_linter_keeps_gpt62_cache_and_effort_contracts(self):
         # The AP-1 instructions exclusion does not extend the AP-11 cache-control
         # or AP-15 configuration_update allowlists to GPT-6.2; each needs its own
-        # documented evidence before those exact-ID sets change.
+        # documented evidence before those exact-ID sets change. Unlisted GPT-6+
+        # effort support is unknown, so AP-15 neither passes nor flags it.
         for model in ("gpt-6.2-sol", "gpt-6.2-astra"):
             payload = gpt61_sol_payload(model=model, instructions="Today is 2026-11-18.")
             payload["input"].insert(
@@ -4434,14 +4435,14 @@ class PromptCacheScriptsTest(unittest.TestCase):
             with self.subTest(model=model):
                 status, output = lint_payload(payload)
 
-                self.assertEqual(status, 1, output)
-                self.assertEqual([item["rule_id"] for item in output["findings"]], ["AP-15"])
+                self.assertEqual(status, 0, output)
+                self.assertEqual(output["findings"], [])
                 self.assertEqual(output["clean_checks"], ["AP-1", "AP-2"])
                 self.assertEqual(output["cache_policy"]["model_support"], "unknown")
                 self.assertFalse(output["cache_policy"]["validated"])
-                self.assertFalse(output["effort_policy"]["per_message_effort_supported"])
-                self.assertTrue(output["effort_policy"]["validated"])
-                self.assertFalse(output["effort_policy"]["valid"])
+                self.assertIsNone(output["effort_policy"]["per_message_effort_supported"])
+                self.assertFalse(output["effort_policy"]["validated"])
+                self.assertIsNone(output["effort_policy"]["valid"])
 
     def test_layout_linter_validates_direct_gpt56_explicit_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4968,7 +4969,7 @@ class PromptCacheScriptsTest(unittest.TestCase):
             ),
             "I non-GPT-6 model": (
                 configuration_update_payload(text_reset, model="gpt-5.6-sol"),
-                "configuration_update is documented only for GPT-6 models",
+                "configuration_update is documented only for GPT-6 and later",
             ),
         }
         for label, (payload, issue) in cases.items():
@@ -4985,7 +4986,8 @@ class PromptCacheScriptsTest(unittest.TestCase):
 
     def test_layout_linter_excludes_gpt61_sol_aliases_from_direct_contract(self):
         # Exact direct IDs only: Bedrock, wrapper, and future variants need
-        # their own evidence before the direct OpenAI contract applies.
+        # their own evidence before the direct OpenAI contract applies; their
+        # configuration_update support is unknown rather than rejected.
         for model in (
             "openai.gpt-6.1-sol",
             "openai/gpt-6.1-sol",
@@ -5000,12 +5002,94 @@ class PromptCacheScriptsTest(unittest.TestCase):
             with self.subTest(model=model):
                 status, output = lint_payload(payload)
 
-                self.assertEqual(status, 1, output)
+                self.assertEqual(status, 0, output)
                 self.assertEqual(output["cache_policy"]["model_support"], "unknown")
                 self.assertFalse(output["cache_policy"]["validated"])
                 self.assertNotIn("AP-11", output["clean_checks"])
-                self.assertFalse(output["effort_policy"]["per_message_effort_supported"])
-                self.assertIn("AP-15", {item["rule_id"] for item in output["findings"]})
+                self.assertIsNone(output["effort_policy"]["per_message_effort_supported"])
+                self.assertEqual(output["findings"], [])
+                self.assertNotIn("AP-15", output["clean_checks"])
+
+    def test_layout_linter_classifies_configuration_update_model_support(self):
+        # Reasoning guide (fetched 2026-12-13): positional updates work on
+        # supported GPT-6 and later models in standard single-agent Responses;
+        # it gives no exhaustive model list. Exact verified IDs pass and direct
+        # pre-GPT-6/o-series IDs are rejected. Unlisted GPT-6+ IDs and aliases,
+        # including provider-prefixed pre-6 IDs, are unknown (JSON null): no
+        # removal or root-effort change is prescribed for them.
+        item = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+        cases = {
+            True: ("gpt-6", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"),
+            False: (
+                "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5", "gpt-5.4", "gpt-4.1", "gpt-4o",
+                "gpt-4o-mini-2024-07-18", "gpt-3.5-turbo", "o1", "o3-mini", "o4-mini",
+            ),
+            None: (
+                "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1", "gpt-6.1-sol-2026-12-01",
+                "gpt-7", "gpt-10.1", "gpt-50", "openai/gpt-6.1-sol", "openai.gpt-6.1-sol",
+                "openai/gpt-5.6-sol", "openai.gpt-5.4", "openrouter/openai/gpt-4o",
+                "azure/o3-mini", "GPT-5.6", "my-gpt-4o-deployment", None,
+            ),
+        }
+        for supported, models in cases.items():
+            for model in models:
+                with self.subTest(model=model):
+                    status, output = lint_payload(configuration_update_payload(item, model))
+                    policy = output["effort_policy"]
+                    ap15 = [(found["severity"], found["issue"].split(";")[0])
+                            for found in output["findings"] if found["rule_id"] == "AP-15"]
+
+                    self.assertIs(policy["per_message_effort_supported"], supported)
+                    self.assertEqual(policy["request_effort"], "medium")
+                    self.assertEqual(policy["per_message_effort_items"], 1)
+                    self.assertEqual(status, int(supported is False), output["findings"])
+                    self.assertEqual(policy["validated"], supported is not None)
+                    self.assertIs(policy["valid"], supported)
+                    self.assertEqual("AP-15" in output["clean_checks"], supported is True)
+                    self.assertEqual(ap15, [(
+                        "high", "configuration_update is documented only for GPT-6 and later"
+                    )] if supported is False else [])
+
+    def test_layout_linter_keeps_independent_checks_on_unverified_routes(self):
+        # AP-15 reports pro mode and effort/format shape findings on unknown routes.
+        update = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+        malformed = {**update, "reasoning": {"effort": "high", "mode": "standard"}}
+        pro = ("high", "configuration_update is rejected in reasoning.mode pro")
+        shape = ("medium", "configuration_update changes only reasoning.effort and "
+                 "text.format (text or json_schema)")
+        pre6 = ("high", "configuration_update is documented only for GPT-6 and later")
+        for model in ("gpt-6.3-astra", "gpt-10.1", "openai/gpt-5.6-sol", "gpt-5.6-sol"):
+            supported = False if model == "gpt-5.6-sol" else None
+            prefix = [pre6] if supported is False else []
+            cases = {
+                "pro": (configuration_update_payload(update, model, mode="pro"), [pro]),
+                "shape": (configuration_update_payload(malformed, model), [shape]),
+                "both": (configuration_update_payload(malformed, model, mode="pro"), [pro, shape]),
+            }
+            for label, (payload, expected) in cases.items():
+                with self.subTest(model=model, case=label):
+                    status, output = lint_payload(payload)
+                    policy = output["effort_policy"]
+                    found = [(item["severity"], item["issue"].split(";")[0])
+                             for item in output["findings"]]
+
+                    self.assertEqual(status, 1, output)
+                    self.assertEqual(found, prefix + expected)
+                    self.assertIs(policy["per_message_effort_supported"], supported)
+                    self.assertEqual(policy["request_effort"], "medium")
+                    self.assertTrue(policy["validated"])
+                    self.assertIs(policy["valid"], False)
+                    self.assertNotIn("AP-15", output["clean_checks"])
+
+    def test_layout_linter_keeps_provider_absent_effort_default(self):
+        # Unknown (null) support is scoped to OpenAI routes; no provider keeps False.
+        status, output = lint_payload({})
+        policy = output["effort_policy"]
+        self.assertEqual(status, 0, output)
+        self.assertEqual(
+            [policy[key] for key in ("provider", "per_message_effort_supported", "validated", "valid")],
+            [None, False, False, None],
+        )
 
     def test_layout_linter_flags_configuration_update_outside_gpt6(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -6792,6 +6876,11 @@ class PromptCacheScriptsTest(unittest.TestCase):
         self.assertNotIn("openai.gpt-6.1-sol", ap15["fix"])
         self.assertIn("standard single-agent", ap15["fix"])
         self.assertIn("pro mode", ap15["avoid"])
+        # Only direct pre-GPT-6 IDs are rejected; other routes stay unverified.
+        self.assertIn("pre-GPT-6", ap15["avoid"])
+        self.assertNotIn("other models", ap15["avoid"])
+        self.assertIn("unverified", ap15["fix"])
+        self.assertIn("vary effort only under adaptive thinking", ap15["avoid"])
         for model in linter.CONFIGURATION_UPDATE_MODELS:
             self.assertIn(model, ap15["fix"], model)
 
