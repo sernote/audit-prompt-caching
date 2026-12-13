@@ -44,9 +44,8 @@ EXPLICIT_CACHE_MODELS = GPT56_MODELS | GPT6_MODELS
 # Exact direct IDs that append Responses root `instructions` after `input`,
 # beyond eligible cache breakpoints; AP-1 skips them. Verify docs to extend.
 INSTRUCTIONS_AFTER_INPUT_MODELS = {"gpt-6.2-sol", "gpt-6.2-astra"}
-# Direct IDs documented for the positional `configuration_update` input item
-# (standard single-agent only); docs cover GPT-6+, so other IDs are unknown
-# unless direct pre-GPT-6 (rejected). Verify current docs.
+# Direct OpenAI models documented for the positional `configuration_update`
+# input item (standard, single-agent mode only). Verify current docs.
 CONFIGURATION_UPDATE_MODELS = GPT6_MODELS
 PRE_GPT6_RE = re.compile(r"(gpt-[1-5](\.\d+)?o?|o[1-9])(-[a-z0-9]+)*")
 # Claude models documented for per-message `output_config.effort` inside a
