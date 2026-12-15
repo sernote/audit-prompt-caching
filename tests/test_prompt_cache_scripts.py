@@ -4719,6 +4719,38 @@ class PromptCacheScriptsTest(unittest.TestCase):
         self.assertEqual(policy["valid"], (not has_ap11) if policy["validated"] else None)
         self.assertEqual("AP-11" in output["clean_checks"], policy["validated"] and not has_ap11)
 
+    def test_layout_linter_scopes_request_ttl_by_surface(self):
+        # Responses/Chat create references and pinned OpenAPI (2026-12-13):
+        # request ttl is "30m" (default) or "12h" on Responses, only "30m" on
+        # Chat. Offline contract only; no live server acceptance observed.
+        responses = {"input": "Explain why the sky is blue."}
+        chat = {"messages": [{"role": "user", "content": "Explain why the sky is blue."}]}
+        fix = "set ttl to {} for this GPT-5.6 contract snapshot"
+        r_issue = ("prompt_cache_options.ttl must be 30m or 12h", fix.format("30m or 12h"))
+        c_issue = ("Chat prompt_cache_options.ttl must be 30m", fix.format("30m"))
+        old_issue = ("prompt_cache_options.ttl must be 30m", fix.format("30m"))
+        # (surface fields, ttl or ... when omitted, expected issue/fix or None)
+        cases = [(responses, "12h", None), (responses, "30m", None), (responses, ..., None),
+                 (chat, "30m", None), (chat, ..., None), (chat, "12h", c_issue),
+                 ({**responses, **chat}, "12h", old_issue)]
+        for value in ("1h", "12H", "", None, 720, True, ["12h"], {"ttl": "12h"}):
+            cases += [(responses, value, r_issue), (chat, value, c_issue)]
+        for surface, ttl, issue in cases:
+            options = {"mode": "implicit"} if ttl is ... else {"mode": "implicit", "ttl": ttl}
+            payload = {"model": "gpt-5.6", **surface, "prompt_cache_options": options}
+            with self.subTest(surface=list(surface), ttl=ttl):
+                status, output = lint_payload(payload)
+
+                self.assert_ap11_coherent(status, output)
+                found = [(item["rule_id"], item["severity"], item["issue"], item["fix"])
+                         for item in output["findings"]
+                         if item["evidence"] == "prompt_cache_options.ttl"]
+                if issue is None:
+                    self.assertEqual(status, 0, output["findings"])
+                    self.assertEqual(output["cache_policy"]["ttl"], "30m" if ttl is ... else ttl)
+                else:
+                    self.assertEqual(found, [("AP-11", "high", *issue)])
+
     def test_layout_linter_accepts_responses_breakpoint_ttl_override(self):
         # Prompt-caching guide, Responses create reference, openai-node v7.45.1
         # and openai-python v3.41.0 (checked 2026-10-29): a Responses content
@@ -4814,7 +4846,7 @@ class PromptCacheScriptsTest(unittest.TestCase):
              marker_path, "unsupported content block type", 0),
             ("item-level path", item_level_marker(), "$.input[0].prompt_cache_breakpoint",
              "supported content block", 0),
-            ("request 12h", responses(twelve, prompt_cache_options={"mode": "explicit", "ttl": "12h"}),
+            ("request 1h", responses(twelve, prompt_cache_options={"mode": "explicit", "ttl": "1h"}),
              "prompt_cache_options.ttl", "must be 30m", 1),
             ("retention", responses(twelve, prompt_cache_retention="24h"),
              "prompt_cache_retention", "deprecated", 1),
@@ -6669,19 +6701,20 @@ class PromptCacheScriptsTest(unittest.TestCase):
     def test_openai_reference_scopes_breakpoint_ttl_override(self):
         # Guide plus openai-node v7.45.1 / openai-python v3.41.0 (2026-10-29):
         # request ttl is the default; a Responses marker ttl may override it.
+        # Responses/Chat create references (2026-12-13): request ttl scope by
+        # surface and the optional Responses per-TTL write split.
         reference = " ".join(
             (ROOT / "audit-prompt-caching" / "references" / "openai.md").read_text().split()
         )
         for stale in ("the only currently documented TTL", "is the only documented TTL",
-                      "as the only TTL"):
+                      "as the only TTL", "guide-only"):
             self.assertNotIn(stale, reference)
         for required in (
-            "request default",
-            'Responses may add `"ttl": "30m"|"12h"` (else inherited)',
-            "higher write rate",
-            "Request-level `ttl: \"12h\"` is guide-only: unresolved",
-            "Chat marker `ttl`/per-response write split are unconfirmed",
-            "no server acceptance",
+            'defaults to `mode: "implicit"` and `ttl: "30m"`. `explicit` mode needs markers.',
+            'Responses create accepts `ttl: "12h"`. Chat request TTL is `"30m"` only.',
+            "inherits TTL. Responses permits overrides. Chat marker TTL is unconfirmed.",
+            "Optional `usage.input_tokens_details.cache_write_tokens_details` splits "
+            "`cache_write_tokens` into `ttl_30m_tokens` and higher-rate `ttl_12h_tokens`",
         ):
             self.assertIn(required, reference)
         # No new pricing multiplier for 12h writes.
