@@ -158,25 +158,19 @@ def usage_object(record):
 
 
 GEMINI_INTERACTIONS_REQUEST_TOTAL_FIELDS = (
-    "total_input_tokens",
-    "totalInputTokens",
-    "total_output_tokens",
-    "totalOutputTokens",
+    "total_input_tokens", "totalInputTokens",
+    "total_output_tokens", "totalOutputTokens",
 )
 
 GEMINI_INTERACTIONS_USAGE_FIELDS = (
-    "total_cached_tokens",
-    "totalCachedTokens",
+    "total_cached_tokens", "totalCachedTokens",
     *GEMINI_INTERACTIONS_REQUEST_TOTAL_FIELDS,
 )
 
 GEMINI_GENERATE_CONTENT_USAGE_FIELDS = (
-    "prompt_token_count",
-    "promptTokenCount",
-    "cached_content_token_count",
-    "cachedContentTokenCount",
-    "candidates_token_count",
-    "candidatesTokenCount",
+    "prompt_token_count", "promptTokenCount",
+    "cached_content_token_count", "cachedContentTokenCount",
+    "candidates_token_count", "candidatesTokenCount",
 )
 
 
@@ -318,34 +312,28 @@ def extract_bedrock(record):
     )
 
 
+def gemini_pairs(usage, names, prefix):
+    return [extracted_value(usage, p, prefix) for p in zip(names[::2], names[1::2])]
+
+
 def extract_gemini_interactions(record):
     usage, prefix = gemini_interactions_usage_envelope(record)
-    return extraction(
-        input_tokens=extracted_value(
-            usage, ("total_input_tokens", "totalInputTokens"), prefix
-        ),
-        cached_tokens=extracted_value(
-            usage, ("total_cached_tokens", "totalCachedTokens"), prefix
-        ),
-        output_tokens=extracted_value(
-            usage, ("total_output_tokens", "totalOutputTokens"), prefix
-        ),
-    )
+    cached, total, out = gemini_pairs(usage, GEMINI_INTERACTIONS_USAGE_FIELDS, prefix)
+    return extraction(input_tokens=total, cached_tokens=cached, output_tokens=out)
 
 
 def extract_gemini_generate_content(record):
     usage, prefix = gemini_generate_content_usage_envelope(record)
-    return extraction(
-        input_tokens=extracted_value(
-            usage, ("prompt_token_count", "promptTokenCount"), prefix
-        ),
-        cached_tokens=extracted_value(
-            usage, ("cached_content_token_count", "cachedContentTokenCount"), prefix
-        ),
-        output_tokens=extracted_value(
-            usage, ("candidates_token_count", "candidatesTokenCount"), prefix
-        ),
-    )
+    thought_names = "thoughts_token_count", "thoughtsTokenCount"
+    names = GEMINI_GENERATE_CONTENT_USAGE_FIELDS + thought_names
+    prompt, cached, (out, path), (thoughts, _) = gemini_pairs(usage, names, prefix)
+    # Candidates and thoughts are disjoint output; a sum has no raw path.
+    whole = [v is not None and v >= 0 and v % 1 == 0 for v in (out, thoughts)]
+    if all(whole):
+        out, path = int(out) + int(thoughts), None
+    elif not whole[0]:
+        out = None
+    return extraction(input_tokens=prompt, cached_tokens=cached, output_tokens=(out, path))
 
 
 def extract_unknown(record):
