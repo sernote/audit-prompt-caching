@@ -40,9 +40,9 @@ Azure prompt caches are temporary and tied to recent use. Compare the user's rep
 
 ### `prompt_cache_key` And Routing Affinity
 
-For GPT-5.6, Azure documents `prompt_cache_key` as the affinity key for reliable matching. Use a stable, non-secret key for requests that may safely share a prefix; do not create a per-request key or embed a raw user/session identifier. Hash or HMAC an appropriate grouping value when isolation is needed.
+Before GPT-5.6, reuse a stable `prompt_cache_key` to help route requests that may safely share a prefix. Use a non-secret key. Do not use a per-request key or a raw user/session identifier. Hash or HMAC an appropriate grouping value when isolation is needed. The GPT-5.6 examples include the key. Its routing effect on GPT-5.6+ remains unverified.
 
-Azure documents a rate cap: above roughly 15 requests per minute for one prefix plus `prompt_cache_key` pair, some requests may miss. Distribute high-volume traffic across several keys with a stable key-to-prefix mapping instead of one global key.
+Before GPT-5.6, above ~15 requests per minute per prefix+key pair, some requests might miss. Spread high volume across keys with a stable key-to-prefix mapping.
 
 ### GPT-5.6+ Breakpoints And Paid Writes
 
@@ -89,7 +89,7 @@ If `cached == 0` for repeated prompts:
 - first cacheable prefix differs
 - tools/schema/image representation differs
 - cache lifetime expired between calls
-- route or affinity field fragmented reuse, or more than ~15 RPM on one prefix+key pair
+- route fragmentation (verify independently). Before GPT-5.6, also check key splits or >~15 RPM per prefix/key pair
 - `prompt_cache_options.mode: explicit` with no marked blocks (caching disabled by design)
 - unsupported model/API (GPT-5.6 params pre-5.6, breakpoints on pre-GPT-6 PTU-M)
 
