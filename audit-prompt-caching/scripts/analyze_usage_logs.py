@@ -70,6 +70,10 @@ BEDROCK_USAGE_FIELDS = (
     "cacheWriteInputTokens",
 )
 
+BEDROCK_WRITE_FIELDS = ("CacheWriteInputTokens", "cacheWriteInputTokens")
+# Anthropic SDK properties: java/php camelCase, csharp/go PascalCase.
+ANTHROPIC_SDK_CREATION_FIELDS = ("cacheCreationInputTokens", "CacheCreationInputTokens")
+
 
 def numeric_value(value):
     if value in (None, "") or isinstance(value, bool):
@@ -280,18 +284,43 @@ def extract_openai(record):
     )
 
 
-def extract_anthropic(record):
+ANTHROPIC_FIELDS = (
+    "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"
+)
+
+
+def anthropic_aliases(field):
+    pascal = field.title().replace("_", "")
+    return field, pascal[0].lower() + pascal[1:], pascal
+
+
+def anthropic_counters(record):
+    """Return (value, path) per field and whether aliases or Bedrock writes conflict."""
     usage, prefix = usage_envelope(record)
-    return extraction(
-        input_tokens=extracted_value(usage, ("input_tokens",), prefix),
-        cache_read_input_tokens=extracted_value(
-            usage, ("cache_read_input_tokens",), prefix
-        ),
-        cache_creation_input_tokens=extracted_value(
-            usage, ("cache_creation_input_tokens",), prefix
-        ),
-        output_tokens=extracted_value(usage, ("output_tokens",), prefix),
-    )
+    provider = provider_name(record)
+    sdk = provider in ("", "anthropic")
+    extracted, conflict = {}, sdk and has_any_field(usage, BEDROCK_WRITE_FIELDS)
+    sdk_alias = False
+    for field in ANTHROPIC_FIELDS:
+        names = anthropic_aliases(field) if sdk else (field,)
+        found = [extracted_value(usage, (name,), prefix) for name in names if name in usage]
+        # Equal aliases agree; differing values must not pick one silently.
+        conflict = conflict or len({value for value, _ in found}) > 1
+        sdk_alias = sdk_alias or any(name in usage for name in names[1:])
+        extracted[field] = found[0] if found else (None, None)
+    # SDK creation counters are non-negative integers; null means not reported.
+    creation = [usage[name] for name in ANTHROPIC_SDK_CREATION_FIELDS if sdk and name in usage]
+    numbers = [numeric_value(value) for value in creation if value is not None]
+    conflict = conflict or any(n is None or n < 0 or n != int(n) for n in numbers)
+    # SDK usage must not silently drop a Bedrock write logged in metrics.
+    metrics = mapping_at(record, ("metrics",))
+    if sdk_alias:
+        conflict = conflict or has_any_field(metrics, BEDROCK_WRITE_FIELDS)
+    return extracted, conflict
+
+
+def extract_anthropic(record):
+    return extraction(**anthropic_counters(record)[0])
 
 
 def extract_bedrock(record):
@@ -355,6 +384,9 @@ class UsageSurfaceAdapter:
 
     def extract(self, record):
         return extract_unknown(record)
+
+    def conflict(self, record):
+        return False
 
 
 class OpenAIUsageAdapter(UsageSurfaceAdapter):
@@ -427,10 +459,16 @@ class AnthropicUsageAdapter(UsageSurfaceAdapter):
                 and has_anthropic_shape(usage)
                 and "prompt_tokens" not in usage
             )
-        return has_anthropic_shape(usage)
+        return has_anthropic_shape(usage) or (
+            has_any_field(usage, ANTHROPIC_SDK_CREATION_FIELDS)
+            and not has_bedrock_usage_fields(mapping_at(record, ("metrics",)))
+        )
 
     def extract(self, record):
         return extract_anthropic(record)
+
+    def conflict(self, record):
+        return anthropic_counters(record)[1]
 
 
 class OpenAICompatibleUsageAdapter(UsageSurfaceAdapter):
@@ -469,12 +507,18 @@ class BedrockUsageAdapter(UsageSurfaceAdapter):
         provider = provider_name(record)
         if provider:
             return provider == self.provider
+        # Shared read/input names alone do not prove Bedrock; a write does.
         return has_bedrock_usage_fields(mapping_at(record, ("metrics",))) or (
-            has_bedrock_usage_fields(usage_object(record))
+            has_any_field(usage_object(record), BEDROCK_WRITE_FIELDS)
         )
 
     def extract(self, record):
         return extract_bedrock(record)
+
+    def conflict(self, record):
+        # Metrics keep precedence but must not silently drop SDK creation in usage.
+        envelopes = (bedrock_usage_envelope(record)[0], usage_object(record))
+        return any(has_any_field(item, ANTHROPIC_SDK_CREATION_FIELDS) for item in envelopes)
 
 
 class GeminiInteractionsUsageAdapter(UsageSurfaceAdapter):
@@ -670,6 +714,7 @@ def normalize_record(record, accounting_mode=None, index=None):
     writes = row["cache_write_tokens"], row["cache_creation_input_tokens"]
     alias = qwen_chat_write_alias(adapter, record, source_fields)
     mismatch = alias and writes[0] != writes[1]
+    conflict = adapter.conflict(record)
     row["cache_benefit_tokens"] = row["cached_tokens"] + row["cache_read_input_tokens"]
     row["cache_write_total_tokens"] = writes[0] if alias and not mismatch else sum(writes)
     total_input_tokens = row["input_tokens"]
@@ -681,13 +726,21 @@ def normalize_record(record, accounting_mode=None, index=None):
         warnings.append(
             {"code": "QWEN_CACHE_WRITE_ALIAS_MISMATCH", "index": index, "message": message}
         )
+    if conflict:
+        message = (
+            "Anthropic SDK usage counters are malformed, disagree, "
+            "or mix with Bedrock cache envelopes"
+        )
+        warnings.append(
+            {"code": "ANTHROPIC_SDK_USAGE_CONFLICT", "index": index, "message": message}
+        )
     row.update(
         {
             "total_input_tokens": total_input_tokens,
             "accounting_semantics": semantics,
             "source_fields": source_fields,
             "denominator_status": "invalid"
-            if mismatch
+            if mismatch or conflict
             else denominator_status(row, semantics, total_input_tokens),
             "warnings": warnings,
         }
@@ -741,7 +794,19 @@ def read_json_records(path):
 
 def read_csv_records(path):
     with Path(path).open(newline="") as handle:
-        return list(csv.DictReader(handle))
+        reader = csv.DictReader(handle)
+        records = list(reader)
+    # A fixed header with SDK creation columns may carry every provider's
+    # optional counters; there a blank cell is an absent counter.
+    if not records or not set(reader.fieldnames) & set(ANTHROPIC_SDK_CREATION_FIELDS):
+        return records
+    counters = {name for field in ANTHROPIC_FIELDS for name in anthropic_aliases(field)}
+    counters.update(BEDROCK_USAGE_FIELDS)
+    return [
+        {key: value for key, value in record.items()
+         if key not in counters or value not in (None, "")}
+        for record in records
+    ]
 
 
 def read_records(path):
