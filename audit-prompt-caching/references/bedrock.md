@@ -33,7 +33,7 @@ AWS now recommends `bedrock-runtime` for new OpenAI- and Anthropic-compatible wo
 - Detect `bedrock-runtime`, `bedrock-mantle`, `ConverseCommand`, `InvokeModelCommand`, `boto3.client("bedrock-runtime")`, `cachePoint`, `cacheDetails`, and both lower-camel/PascalCase cache usage fields; classify each usage object as Converse-additive or OpenAI-inclusive before computing a ratio. Classify GPT-6.1 Sol usage as ambiguous until its raw per-route/API usage and accounting are verified.
 - Inspect `system`, `messages`, tools, and document blocks before the cache point. Dynamic user-specific intro before `cachePoint` can force writes without reads.
 - Confirm model-family support, token minimum, checkpoint count, and valid cache-point locations.
-- Check the model card for in-Region support by model ID, endpoint, request region and profile before inferring drift. For cross-region profiles, check routed model and CloudTrail `additionalEventData.inferenceRegion`. AWS says high demand may raise cross-region cache writes. OpenAI Runtime cache routes use profiles.
+- Before inferring drift, check the model card for in-Region support by model ID, endpoint, request region and profile. For cross-region profiles, compare the routed model and serving region (CloudTrail `additionalEventData.inferenceRegion`) across calls. AWS says high demand may increase cross-region cache writes.
 - Confirm on-demand inference: prompt caching is not supported for batch inference.
 - Keep tools and schemas stable across repeated requests.
 - Distinguish write/create tokens from read tokens; writes alone do not prove savings.
