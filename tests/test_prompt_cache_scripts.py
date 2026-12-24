@@ -94,7 +94,9 @@ PLUGIN_EVAL_SKILL_TOKEN_BASELINE = 5526
 # 382361 -> 382760 chars, or 95591 -> 95690 (+99), aggregate estimate.
 # Measured across the portable files after adding read coverage, a bounded
 # prefix comparison, grouped locator output and the missing-telemetry eval.
-PLUGIN_EVAL_DEFERRED_TOKEN_CEILING = 97082
+# Anthropic SDK usage-field placeholder/malformed-counter guards remeasured on
+# top of that: 97805 -> 98320 (+515; 391220 -> 393278 chars).
+PLUGIN_EVAL_DEFERRED_TOKEN_CEILING = 98320
 # Future wording changes must remeasure and update this ceiling; include the
 # before/after measurements in the PR description without compressing guidance.
 BASELINE_DESCRIPTION_CHARS = 679
@@ -1665,6 +1667,752 @@ class PromptCacheScriptsTest(unittest.TestCase):
             },
         )
         self.assertEqual(event["denominator_status"], "valid")
+
+    # Anthropic prompt-caching guide: SDK properties spell the snake_case usage
+    # fields as cacheCreationInputTokens/cacheReadInputTokens (java, php) and
+    # CacheCreationInputTokens/CacheReadInputTokens (csharp, go); totals stay
+    # additive. Only the creation name is distinctive: Bedrock shares the rest.
+    ANTHROPIC_SDK_USAGE = {
+        "camel": ("inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"),
+        "pascal": ("InputTokens", "CacheReadInputTokens", "CacheCreationInputTokens", "OutputTokens"),
+        "snake": ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"),
+    }
+
+    def anthropic_sdk_usage(self, style, values=(70, 8192, 4096, 16)):
+        return {
+            name: value
+            for name, value in zip(self.ANTHROPIC_SDK_USAGE[style], values)
+            if value is not None
+        }
+
+    def anthropic_sdk_source_fields(self, style, prefix="usage.", creation=True):
+        names = self.ANTHROPIC_SDK_USAGE[style]
+        return {
+            "input_tokens": prefix + names[0],
+            "cached_tokens": None,
+            "cache_read_input_tokens": prefix + names[1],
+            "cache_creation_input_tokens": prefix + names[2] if creation else None,
+            "cache_write_tokens": None,
+            "output_tokens": prefix + names[3],
+        }
+
+    def test_analyze_usage_logs_reads_anthropic_sdk_creation_properties(self):
+        for style in ("camel", "pascal", "snake"):
+            usage = self.anthropic_sdk_usage(style)
+            records = {
+                "unlabelled": ({"usage": usage}, "anthropic-compatible", "usage."),
+                "flat": (dict(usage), "anthropic-compatible", ""),
+                "explicit": ({"provider": "anthropic", "usage": usage}, "anthropic", "usage."),
+            }
+            for shape, (record, provider, prefix) in records.items():
+                with self.subTest(style=style, shape=shape):
+                    event = self.normalized_event(record)
+                    self.assertEqual(event["provider"], provider)
+                    self.assertEqual(event["input_tokens"], 70)
+                    self.assertEqual(event["cache_read_input_tokens"], 8192)
+                    self.assertEqual(event["cache_creation_input_tokens"], 4096)
+                    self.assertEqual(event["output_tokens"], 16)
+                    self.assertEqual(event["total_input_tokens"], 12358)
+                    self.assertEqual(event["accounting_semantics"], "additive")
+                    self.assertEqual(event["denominator_status"], "valid")
+                    self.assertEqual(event["warnings"], [])
+                    self.assertEqual(
+                        event["source_fields"],
+                        self.anthropic_sdk_source_fields(style, prefix),
+                    )
+                    summary = self.usage_summary(record)
+                    self.assertEqual(summary["total_input_tokens"], 12358)
+                    self.assertEqual(summary["measured_cache_hit_ratio"], 0.6629)
+
+    def test_analyze_usage_logs_recognizes_zero_anthropic_sdk_creation(self):
+        for style in ("camel", "pascal"):
+            usage = self.anthropic_sdk_usage(style, (70, 8192, 0, 16))
+            with self.subTest(style=style):
+                event = self.normalized_event({"usage": usage})
+                self.assertEqual(event["provider"], "anthropic-compatible")
+                self.assertEqual(event["total_input_tokens"], 8262)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(
+                    event["source_fields"], self.anthropic_sdk_source_fields(style)
+                )
+
+    def test_analyze_usage_logs_reads_explicit_anthropic_sdk_read_only_usage(self):
+        for style in ("camel", "pascal"):
+            usage = self.anthropic_sdk_usage(style, (70, 8192, None, 16))
+            with self.subTest(style=style):
+                event = self.normalized_event({"provider": "anthropic", "usage": usage})
+                self.assertEqual(event["provider"], "anthropic")
+                self.assertEqual(event["total_input_tokens"], 8262)
+                self.assertEqual(event["accounting_semantics"], "additive")
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(
+                    event["source_fields"],
+                    self.anthropic_sdk_source_fields(style, creation=False),
+                )
+
+    def test_analyze_usage_logs_leaves_unlabelled_shared_sdk_usage_ambiguous(self):
+        # Without a creation or write counter, these names are shared by the
+        # Anthropic SDKs and Bedrock and do not prove a provider.
+        for style in ("camel", "pascal"):
+            usage = self.anthropic_sdk_usage(style, (70, 8192, None, 16))
+            for shape, record in {"usage": {"usage": usage}, "flat": dict(usage)}.items():
+                with self.subTest(style=style, shape=shape):
+                    event = self.normalized_event(record)
+                    self.assertEqual(event["provider"], "unknown")
+                    self.assertEqual(event["accounting_semantics"], "ambiguous")
+                    self.assertEqual(event["denominator_status"], "ambiguous")
+                    self.assertEqual(
+                        [warning["code"] for warning in event["warnings"]],
+                        ["AMBIGUOUS_ACCOUNTING_SEMANTICS"],
+                    )
+
+    def test_analyze_usage_logs_keeps_bedrock_without_anthropic_sdk_creation(self):
+        pascal = self.anthropic_sdk_usage("pascal", (70, 8192, None, 16))
+        camel = self.anthropic_sdk_usage("camel", (70, 8192, None, 16))
+        records = {
+            "metrics-read-only": ({"metrics": pascal}, "metrics.", 8262),
+            "labelled-read-only": ({"provider": "bedrock", "usage": camel}, "usage.", 8262),
+            "unlabelled-write": (
+                {"usage": {**camel, "cacheWriteInputTokens": 4096}}, "usage.", 12358
+            ),
+            "unlabelled-zero-write": (
+                {"usage": {**pascal, "CacheWriteInputTokens": 0}}, "usage.", 8262
+            ),
+        }
+        for shape, (record, prefix, total) in records.items():
+            with self.subTest(shape=shape):
+                event = self.normalized_event(record)
+                self.assertEqual(event["provider"], "bedrock")
+                self.assertEqual(event["total_input_tokens"], total)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(event["warnings"], [])
+                self.assertTrue(event["source_fields"]["input_tokens"].startswith(prefix))
+
+    def test_analyze_usage_logs_rejects_conflicting_anthropic_sdk_usage(self):
+        camel = self.anthropic_sdk_usage("camel")
+        pascal = self.anthropic_sdk_usage("pascal")
+        snake = self.anthropic_sdk_usage("snake")
+        shared_metrics = self.anthropic_sdk_usage("pascal", (70, 8192, None, 16))
+        camel_metrics = self.anthropic_sdk_usage("camel", (70, 8192, None, 16))
+        records = {
+            "unlabelled-camel-write": {"usage": {**camel, "cacheWriteInputTokens": 1024}},
+            "unlabelled-pascal-write": {"usage": {**pascal, "CacheWriteInputTokens": 4096}},
+            "flat-camel-write": {**camel, "cacheWriteInputTokens": 0},
+            "anthropic-camel-write": {
+                "provider": "anthropic",
+                "usage": {**camel, "cacheWriteInputTokens": 1024},
+            },
+            "anthropic-write-only": {
+                "provider": "anthropic",
+                "usage": {
+                    **self.anthropic_sdk_usage("camel", (70, 8192, None, 16)),
+                    "cacheWriteInputTokens": 4096,
+                },
+            },
+            "bedrock-camel-creation": {
+                "provider": "bedrock",
+                "usage": {**camel, "cacheWriteInputTokens": 1024},
+            },
+            "bedrock-creation-only": {"provider": "bedrock", "usage": camel},
+            "unlabelled-snake-camel": {
+                "usage": {**snake, "cacheCreationInputTokens": 1024}
+            },
+            "anthropic-camel-pascal": {
+                "provider": "anthropic",
+                "usage": {**camel, "CacheCreationInputTokens": 1024},
+            },
+            # Bedrock metrics keep precedence, but cannot silently drop an SDK
+            # creation counter carried by the other envelope.
+            "unlabelled-creation-shared-metrics": {"usage": camel, "metrics": shared_metrics},
+            "unlabelled-creation-camel-metrics": {"usage": pascal, "metrics": camel_metrics},
+            "unlabelled-creation-zero-write-metrics": {
+                "usage": camel,
+                "metrics": {**shared_metrics, "CacheWriteInputTokens": 0},
+            },
+            "unlabelled-creation-and-write-metrics": {
+                "usage": {**camel, "cacheWriteInputTokens": 1},
+                "metrics": shared_metrics,
+            },
+            "flat-creation-shared-metrics": {**pascal, "metrics": shared_metrics},
+            "bedrock-creation-metrics": {
+                "provider": "bedrock",
+                "usage": camel,
+                "metrics": shared_metrics,
+            },
+            "anthropic-sdk-metrics-write": {
+                "provider": "anthropic",
+                "usage": camel,
+                "metrics": {**shared_metrics, "CacheWriteInputTokens": 4096},
+            },
+            "anthropic-sdk-read-only-metrics-write": {
+                "provider": "anthropic",
+                "usage": camel_metrics,
+                "metrics": {"cacheWriteInputTokens": 4096},
+            },
+            # review-2 observation 1: snake read/input selects the Anthropic
+            # adapter, but an SDK creation alias must not hide a metrics write.
+            "unlabelled-mixed-spellings-metrics-write": {
+                "usage": {
+                    "input_tokens": 70,
+                    "cache_read_input_tokens": 8192,
+                    "cacheCreationInputTokens": 4096,
+                },
+                "metrics": {
+                    "InputTokens": 70,
+                    "CacheReadInputTokens": 8192,
+                    "CacheWriteInputTokens": 100,
+                },
+            },
+        }
+        for name, record in records.items():
+            for mode in ((), ("--accounting-mode", "additive"), ("--accounting-mode", "inclusive")):
+                with self.subTest(shape=name, mode=mode):
+                    event = self.normalized_event(record, *mode)
+                    self.assertEqual(event["denominator_status"], "invalid")
+                    self.assertIn(
+                        "ANTHROPIC_SDK_USAGE_CONFLICT",
+                        [warning["code"] for warning in event["warnings"]],
+                    )
+            with self.subTest(shape=name, summary=True):
+                self.assertEqual(self.usage_summary(record)["denominator_status"], "invalid")
+
+    def test_analyze_usage_logs_rejects_malformed_anthropic_sdk_creation(self):
+        # SDK creation counters are non-negative integers; a present non-null
+        # value that is not one must not produce a valid denominator.
+        for style in ("camel", "pascal"):
+            for value in ("abc", "", True, -5, 1.5, "1.5", "nan"):
+                usage = self.anthropic_sdk_usage(style, (70, 8192, value, 16))
+                for shape, record in {
+                    "unlabelled": {"usage": usage},
+                    "flat": dict(usage),
+                    "explicit": {"provider": "anthropic", "usage": usage},
+                }.items():
+                    for mode in ((), ("--accounting-mode", "additive")):
+                        with self.subTest(style=style, value=value, shape=shape, mode=mode):
+                            event = self.normalized_event(record, *mode)
+                            self.assertEqual(event["denominator_status"], "invalid")
+                            self.assertIn(
+                                "ANTHROPIC_SDK_USAGE_CONFLICT",
+                                [warning["code"] for warning in event["warnings"]],
+                            )
+
+    def test_analyze_usage_logs_rejects_malformed_anthropic_sdk_input_counters(self):
+        # Base, read and creation SDK counters feed the additive denominator; a
+        # present non-null value that is not a non-negative integer (JSON
+        # whitespace included) must not leave a shortened valid total.
+        malformed = (-1, 1.5, "bad", False, " ")
+        for style in ("camel", "pascal"):
+            for position, counter in enumerate(("base", "read", "creation")):
+                for value in malformed:
+                    values = [70, 8192, 4096, 16]
+                    values[position] = value
+                    usage = self.anthropic_sdk_usage(style, values)
+                    for shape, record in {
+                        "unlabelled": {"usage": usage},
+                        "explicit": {"provider": "anthropic", "usage": usage},
+                    }.items():
+                        with self.subTest(style=style, counter=counter, value=value, shape=shape):
+                            self.assert_anthropic_sdk_conflict(record)
+        # Mixed wire/SDK spellings in one usage object.
+        for value in malformed:
+            for shape, usage in {
+                "read": {"input_tokens": 70, "cacheReadInputTokens": value,
+                         "cache_creation_input_tokens": 4096},
+                "base": {"inputTokens": value, "cache_read_input_tokens": 8192,
+                         "cacheCreationInputTokens": 4096},
+                # SDK input properties identify the payload; its snake read
+                # counter is validated too.
+                "snake-read": {"inputTokens": 70, "cache_read_input_tokens": value,
+                               "cacheCreationInputTokens": 4096},
+            }.items():
+                with self.subTest(mixed=shape, value=value):
+                    self.assert_anthropic_sdk_conflict({"usage": usage})
+
+    def assert_anthropic_sdk_conflict(self, record):
+        for mode in ((), ("--accounting-mode", "additive"), ("--accounting-mode", "inclusive")):
+            event = self.normalized_event(record, *mode)
+            self.assertEqual(event["denominator_status"], "invalid", mode)
+            self.assertIn(
+                "ANTHROPIC_SDK_USAGE_CONFLICT",
+                [warning["code"] for warning in event["warnings"]],
+            )
+        self.assertEqual(self.usage_summary(record)["denominator_status"], "invalid")
+
+    def test_analyze_usage_logs_keeps_null_anthropic_sdk_counters_unreported(self):
+        # Null is "not reported", not malformed; wire records keep their values.
+        camel = self.anthropic_sdk_usage("camel")
+        snake = self.anthropic_sdk_usage("snake")
+        records = {
+            "camel-null-read": ({"usage": {**camel, "cacheReadInputTokens": None}},
+                                "valid", 4166, "usage.cacheReadInputTokens"),
+            "pascal-null-base": (
+                {"usage": {**self.anthropic_sdk_usage("pascal"), "InputTokens": None}},
+                "ambiguous", 12288, "usage.CacheReadInputTokens",
+            ),
+            "sdk-null-snake-read": (
+                {"usage": {"inputTokens": 70, "cache_read_input_tokens": None,
+                           "cacheCreationInputTokens": 4096}},
+                "valid", 4166, "usage.cache_read_input_tokens",
+            ),
+            "wire-malformed-read": ({"usage": {**snake, "cache_read_input_tokens": "bad"}},
+                                    "valid", 4166, "usage.cache_read_input_tokens"),
+            "minimax-wire": ({"provider": "minimax", "usage": snake},
+                             "valid", 12358, "usage.cache_read_input_tokens"),
+        }
+        for name, (record, status, total, read_path) in records.items():
+            with self.subTest(shape=name):
+                event = self.normalized_event(record)
+                self.assertEqual(event["denominator_status"], status)
+                self.assertEqual(event["total_input_tokens"], total)
+                self.assertEqual(event["source_fields"]["cache_read_input_tokens"], read_path)
+                self.assertNotIn(
+                    "ANTHROPIC_SDK_USAGE_CONFLICT",
+                    [warning["code"] for warning in event["warnings"]],
+                )
+
+    def test_analyze_usage_logs_ignores_null_anthropic_sdk_placeholders(self):
+        # A null alias or opposing-envelope placeholder is unreported: it must
+        # not veto, override or hide an observed counter.
+        camel = self.anthropic_sdk_usage("camel")
+        pascal = self.anthropic_sdk_usage("pascal")
+        snake = self.anthropic_sdk_usage("snake")
+        bedrock = {**self.anthropic_sdk_usage("camel", (70, 8192, None, 16)),
+                   "cacheWriteInputTokens": 4096}
+        shared_metrics = self.anthropic_sdk_usage("pascal", (70, 8192, None, 16))
+        records = {
+            "null-snake-read-alias": (
+                {"provider": "anthropic", "usage": {**camel, "cache_read_input_tokens": None}},
+                "anthropic", "usage.cacheReadInputTokens", "usage.cacheCreationInputTokens",
+            ),
+            "null-camel-creation-alias": (
+                {"provider": "anthropic", "usage": {**pascal, "cacheCreationInputTokens": None}},
+                "anthropic", "usage.CacheReadInputTokens", "usage.CacheCreationInputTokens",
+            ),
+            "null-sdk-alias-on-wire": (
+                {"usage": {**snake, "CacheCreationInputTokens": None}},
+                "anthropic-compatible", "usage.cache_read_input_tokens",
+                "usage.cache_creation_input_tokens",
+            ),
+            "null-usage-bedrock-write": (
+                {"usage": {**camel, "cacheWriteInputTokens": None}},
+                "anthropic-compatible", "usage.cacheReadInputTokens",
+                "usage.cacheCreationInputTokens",
+            ),
+            "null-metrics-bedrock-write": (
+                {"usage": camel, "metrics": {"CacheWriteInputTokens": None}},
+                "anthropic-compatible", "usage.cacheReadInputTokens",
+                "usage.cacheCreationInputTokens",
+            ),
+            "anthropic-null-metrics-bedrock-write": (
+                {"provider": "anthropic", "usage": camel,
+                 "metrics": {"cacheWriteInputTokens": None}},
+                "anthropic", "usage.cacheReadInputTokens", "usage.cacheCreationInputTokens",
+            ),
+            "bedrock-null-sdk-creation": (
+                {"provider": "bedrock", "usage": {**bedrock, "cacheCreationInputTokens": None}},
+                "bedrock", "usage.cacheReadInputTokens", "usage.cacheWriteInputTokens",
+            ),
+            "inferred-bedrock-null-sdk-creation": (
+                {"usage": {**bedrock, "CacheCreationInputTokens": None}},
+                "bedrock", "usage.cacheReadInputTokens", "usage.cacheWriteInputTokens",
+            ),
+            "metrics-bedrock-null-sdk-creation": (
+                {"usage": {**shared_metrics, "cacheCreationInputTokens": None},
+                 "metrics": {**shared_metrics, "CacheWriteInputTokens": 4096}},
+                "bedrock", "metrics.CacheReadInputTokens", "metrics.CacheWriteInputTokens",
+            ),
+        }
+        for name, (record, provider, read_path, creation_path) in records.items():
+            for mode in ((), ("--accounting-mode", "inclusive")):
+                with self.subTest(shape=name, mode=mode):
+                    event = self.normalized_event(record, *mode)
+                    self.assertEqual(event["provider"], provider)
+                    self.assertEqual(event["total_input_tokens"], 12358)
+                    self.assertEqual(event["denominator_status"], "valid")
+                    self.assertEqual(event["warnings"], [])
+                    self.assertEqual(
+                        event["source_fields"]["cache_read_input_tokens"], read_path
+                    )
+                    self.assertEqual(
+                        event["source_fields"]["cache_creation_input_tokens"], creation_path
+                    )
+        # An all-null metrics envelope is not accounting evidence over usage.
+        null_metrics = {"InputTokens": None, "CacheReadInputTokens": None,
+                        "CacheWriteInputTokens": None}
+        shadowed = {
+            "sdk-under-null-metrics": (
+                {"usage": camel, "metrics": null_metrics},
+                "anthropic-compatible", "usage.cacheCreationInputTokens",
+            ),
+            "null-sdk-read-alias-on-wire": (
+                {"usage": {**snake, "cacheReadInputTokens": None}},
+                "anthropic-compatible", "usage.cache_creation_input_tokens",
+            ),
+            # Only a reported SDK alias competes with a metrics write.
+            "null-sdk-read-alias-on-wire-metrics-write": (
+                {"usage": {**snake, "cacheReadInputTokens": None},
+                 "metrics": {"CacheWriteInputTokens": 100}},
+                "anthropic-compatible", "usage.cache_creation_input_tokens",
+            ),
+        }
+        for name, (record, provider, creation_path) in shadowed.items():
+            with self.subTest(shadowed=name):
+                event = self.normalized_event(record)
+                self.assertEqual(event["provider"], provider)
+                self.assertEqual(event["total_input_tokens"], 12358)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(event["warnings"], [])
+                self.assertEqual(
+                    event["source_fields"]["cache_creation_input_tokens"], creation_path
+                )
+        # Null-only metrics keep their prior status and provenance.
+        event = self.normalized_event({"provider": "bedrock", "metrics": null_metrics})
+        self.assertEqual(event["denominator_status"], "ambiguous")
+        self.assertEqual(event["source_fields"]["input_tokens"], "metrics.InputTokens")
+        # Real values still conflict when a placeholder sits beside them.
+        conflicts = {
+            "metrics-write-with-null": {
+                "usage": camel,
+                "metrics": {"CacheWriteInputTokens": 100, "cacheWriteInputTokens": None},
+            },
+            "alias-values-with-null": {
+                "provider": "anthropic",
+                "usage": {**camel, "CacheCreationInputTokens": 1024,
+                          "cache_creation_input_tokens": None},
+            },
+            "usage-write-with-null-metrics": {
+                "usage": {**camel, "cacheWriteInputTokens": 1},
+                "metrics": {"CacheWriteInputTokens": None},
+            },
+        }
+        for name, record in conflicts.items():
+            with self.subTest(conflict=name):
+                self.assert_anthropic_sdk_conflict(record)
+
+    def test_analyze_usage_logs_separates_anthropic_sdk_from_openai_details(self):
+        # Unlabelled OpenAI inference keys on a details object; a null one is a
+        # placeholder, but a real breakdown beside SDK creation is a conflict.
+        sdk = {"input_tokens": 70, "cacheReadInputTokens": 8192,
+               "cacheCreationInputTokens": 4096}
+        for key in ("input_tokens_details", "prompt_tokens_details"):
+            with self.subTest(placeholder=key):
+                event = self.normalized_event({"usage": {**sdk, key: None}})
+                self.assertEqual(event["provider"], "anthropic-compatible")
+                self.assertEqual(event["total_input_tokens"], 12358)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(event["warnings"], [])
+            with self.subTest(breakdown=key):
+                self.assert_anthropic_sdk_conflict(
+                    {"usage": {**sdk, key: {"cached_tokens": 0}}}
+                )
+        # Ordinary and explicit OpenAI paths are unchanged.
+        openai = {"input_tokens": 70, "input_tokens_details": {"cached_tokens": 0}}
+        for name, record in {
+            "unlabelled": {"usage": openai},
+            "null-details": {"usage": {"input_tokens": 70, "input_tokens_details": None}},
+            "explicit-with-sdk": {"provider": "openai", "usage": {**sdk, **openai}},
+        }.items():
+            with self.subTest(openai=name):
+                event = self.normalized_event(record)
+                self.assertEqual(event["provider"], "openai")
+                self.assertEqual(event["total_input_tokens"], 70)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(event["warnings"], [])
+
+    def test_analyze_usage_logs_keeps_valid_anthropic_sdk_envelopes(self):
+        camel = self.anthropic_sdk_usage("camel")
+        shared_metrics = self.anthropic_sdk_usage("pascal", (70, 8192, None, 16))
+        read_only = self.anthropic_sdk_usage("camel", (70, 8192, None, 16))
+        records = {
+            # Explicit Anthropic with ancillary shared metrics reads usage.
+            "anthropic-shared-metrics": (
+                {"provider": "anthropic", "usage": camel, "metrics": shared_metrics},
+                "anthropic", 12358, "usage.cacheCreationInputTokens",
+            ),
+            # A null SDK creation counter is treated like an absent one.
+            "unlabelled-null-creation": (
+                {"usage": {**read_only, "cacheCreationInputTokens": None}},
+                "anthropic-compatible", 8262, "usage.cacheCreationInputTokens",
+            ),
+            "unlabelled-string-creation": (
+                {"usage": {**read_only, "CacheCreationInputTokens": "4096"}},
+                "anthropic-compatible", 12358, "usage.CacheCreationInputTokens",
+            ),
+            # Ordinary Bedrock metrics beside SDK read-only usage keep precedence.
+            "bedrock-metrics-write": (
+                {"usage": read_only, "metrics": {**shared_metrics, "CacheWriteInputTokens": 4096}},
+                "bedrock", 12358, "metrics.CacheWriteInputTokens",
+            ),
+        }
+        for name, (record, provider, total, creation_path) in records.items():
+            with self.subTest(shape=name):
+                event = self.normalized_event(record)
+                self.assertEqual(event["provider"], provider)
+                self.assertEqual(event["total_input_tokens"], total)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(event["warnings"], [])
+                self.assertEqual(
+                    event["source_fields"]["cache_creation_input_tokens"], creation_path
+                )
+
+    def test_analyze_usage_logs_accepts_agreeing_anthropic_usage_spellings(self):
+        # One alias per canonical counter, or equal duplicate aliases, do not
+        # contradict each other; provenance keeps each raw alias.
+        usage = {**self.anthropic_sdk_usage("snake"), **self.anthropic_sdk_usage("camel")}
+        event = self.normalized_event({"provider": "anthropic", "usage": usage})
+        self.assertEqual(event["total_input_tokens"], 12358)
+        self.assertEqual(event["denominator_status"], "valid")
+        self.assertEqual(event["warnings"], [])
+        self.assertEqual(event["source_fields"], self.anthropic_sdk_source_fields("snake"))
+        split = {
+            "input_tokens": 70,
+            "cache_read_input_tokens": 8192,
+            "cacheCreationInputTokens": 4096,
+            "output_tokens": 16,
+        }
+        for shape, record in {
+            "explicit": {"provider": "anthropic", "usage": split},
+            "unlabelled": {"usage": split},
+        }.items():
+            with self.subTest(split=shape):
+                event = self.normalized_event(record)
+                self.assertEqual(event["total_input_tokens"], 12358)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(event["warnings"], [])
+                self.assertEqual(
+                    event["source_fields"],
+                    {
+                        **self.anthropic_sdk_source_fields("snake"),
+                        "cache_creation_input_tokens": "usage.cacheCreationInputTokens",
+                    },
+                )
+
+    def csv_usage(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.csv"
+            path.write_text(text)
+            normalized = run_script("analyze_usage_logs.py", "--jsonl-normalized", path)
+            summary = run_script("analyze_usage_logs.py", path)
+        self.assertEqual(normalized.returncode, 0, normalized.stderr)
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        events = [json.loads(line) for line in normalized.stdout.splitlines()]
+        return events, json.loads(summary.stdout)
+
+    def test_analyze_usage_logs_reads_mixed_provider_sdk_csv(self):
+        # One fixed CSV header can carry both the Bedrock write and the SDK
+        # creation column; each row fills one, and a blank cell is absent.
+        events, summary = self.csv_usage(
+            "provider,inputTokens,cacheReadInputTokens,cacheCreationInputTokens,"
+            "cacheWriteInputTokens,outputTokens\n"
+            "bedrock,70,8192,,4096,16\n"
+            "anthropic,70,8192,4096,,16\n"
+        )
+        writes = {"bedrock": "cacheWriteInputTokens", "anthropic": "cacheCreationInputTokens"}
+        self.assertEqual([event["provider"] for event in events], list(writes))
+        for event in events:
+            with self.subTest(provider=event["provider"]):
+                self.assertEqual(event["total_input_tokens"], 12358)
+                self.assertEqual(event["denominator_status"], "valid")
+                self.assertEqual(event["warnings"], [])
+                self.assertEqual(
+                    event["source_fields"],
+                    {
+                        **self.anthropic_sdk_source_fields("camel", ""),
+                        "cache_creation_input_tokens": writes[event["provider"]],
+                    },
+                )
+        self.assertEqual(summary["total_input_tokens"], 24716)
+        self.assertEqual(summary["denominator_status"], "valid")
+        self.assertEqual(summary["warnings"], [])
+        self.assertEqual(summary["measured_cache_hit_ratio"], 0.6629)
+
+    def test_analyze_usage_logs_reads_mixed_casing_sdk_csv(self):
+        # Rows under one header may use different casing conventions; only
+        # blank cells are absent, so real values, zero and conflicts survive.
+        styles = ("snake", "camel", "pascal")
+        header = [
+            "provider",
+            *(name for style in styles for name in self.ANTHROPIC_SDK_USAGE[style]),
+            "cacheWriteInputTokens",
+            "CacheWriteInputTokens",
+        ]
+        pascal_bedrock = self.anthropic_sdk_usage("pascal", (70, 8192, None, 16))
+        valid = {
+            "snake-zero": ("anthropic", self.anthropic_sdk_usage("snake", (70, 8192, 0, 16)),
+                           8262, self.anthropic_sdk_source_fields("snake", "")),
+            "camel": ("anthropic", self.anthropic_sdk_usage("camel"),
+                      12358, self.anthropic_sdk_source_fields("camel", "")),
+            "unlabelled-pascal": ("", self.anthropic_sdk_usage("pascal"),
+                                  12358, self.anthropic_sdk_source_fields("pascal", "")),
+            "bedrock-pascal": (
+                "bedrock", {**pascal_bedrock, "CacheWriteInputTokens": 4096}, 12358,
+                {**self.anthropic_sdk_source_fields("pascal", ""),
+                 "cache_creation_input_tokens": "CacheWriteInputTokens"},
+            ),
+        }
+        invalid = {
+            "disagreeing": ("anthropic", {**self.anthropic_sdk_usage("snake"),
+                                          "cacheCreationInputTokens": 1024}),
+            "malformed": ("anthropic", self.anthropic_sdk_usage("camel", (70, 8192, "abc", 16))),
+            "bedrock-creation": ("bedrock", {**self.anthropic_sdk_usage("camel"),
+                                             "cacheWriteInputTokens": 4096}),
+        }
+        cases = [*valid.items(), *invalid.items()]
+        lines = [",".join(header)]
+        for _, (provider, counters, *_) in cases:
+            values = {"provider": provider, **counters}
+            lines.append(",".join(str(values.get(name, "")) for name in header))
+        events, summary = self.csv_usage("\n".join(lines) + "\n")
+        self.assertEqual(len(events), len(cases))
+        for (name, case), event in zip(cases, events):
+            with self.subTest(row=name):
+                if name in valid:
+                    self.assertEqual(event["total_input_tokens"], case[2])
+                    self.assertEqual(event["denominator_status"], "valid")
+                    self.assertEqual(event["warnings"], [])
+                    self.assertEqual(event["source_fields"], case[3])
+                else:
+                    self.assertEqual(event["denominator_status"], "invalid")
+                    self.assertIn(
+                        "ANTHROPIC_SDK_USAGE_CONFLICT",
+                        [warning["code"] for warning in event["warnings"]],
+                    )
+        self.assertEqual(summary["denominator_status"], "invalid")
+        # A regular CSV without SDK creation columns keeps a blank cell's path.
+        events, _ = self.csv_usage(
+            "provider,input_tokens,cache_read_input_tokens,cache_creation_input_tokens,"
+            "output_tokens\nanthropic,70,8192,,16\n"
+        )
+        self.assertEqual(events[0]["total_input_tokens"], 8262)
+        self.assertEqual(events[0]["denominator_status"], "valid")
+        self.assertEqual(
+            events[0]["source_fields"], self.anthropic_sdk_source_fields("snake", "")
+        )
+
+    def test_analyze_usage_logs_treats_whitespace_sdk_csv_cells_as_blank(self):
+        # Under an SDK-column header a whitespace-only optional counter cell is
+        # absent exactly like an empty one; nonblank values and zero survive.
+        header = (
+            "provider,inputTokens,cacheReadInputTokens,cacheCreationInputTokens,"
+            "cacheWriteInputTokens,outputTokens\n"
+        )
+        rows = ("bedrock,70,8192,{},4096,16\n"
+                "anthropic,70,8192,4096,{},16\n"
+                "anthropic,70,{},4096,{},16\n")
+        blank, blank_summary = self.csv_usage(header + rows.format("", "", "", ""))
+        for cell in (" ", "\t", "  "):
+            with self.subTest(cell=repr(cell)):
+                spaced, spaced_summary = self.csv_usage(header + rows.format(*[cell] * 4))
+                self.assertEqual(spaced, blank)
+                self.assertEqual(spaced_summary, blank_summary)
+        self.assertEqual([event["denominator_status"] for event in blank], ["valid"] * 3)
+        kept, _ = self.csv_usage(
+            header + "anthropic,70, 0 ,4096, ,16\nanthropic,70, bad ,4096, ,16\n"
+        )
+        self.assertEqual(kept[0]["total_input_tokens"], 4166)
+        self.assertEqual(kept[0]["denominator_status"], "valid")
+        self.assertEqual(kept[0]["source_fields"]["cache_read_input_tokens"],
+                         "cacheReadInputTokens")
+        self.assertEqual(kept[1]["denominator_status"], "invalid")
+        # Without an SDK creation column a whitespace cell keeps its path.
+        events, _ = self.csv_usage(
+            "provider,input_tokens,cache_read_input_tokens,cache_creation_input_tokens,"
+            "output_tokens\nanthropic,70,8192, ,16\n"
+        )
+        self.assertEqual(events[0]["total_input_tokens"], 8262)
+        self.assertEqual(events[0]["denominator_status"], "valid")
+        self.assertEqual(
+            events[0]["source_fields"], self.anthropic_sdk_source_fields("snake", "")
+        )
+
+    def test_analyze_usage_logs_reads_mixed_snake_and_bedrock_csv(self):
+        # A fixed header mixing snake_case and Bedrock/SDK spellings without an
+        # SDK creation column: each row's blank optional cells are absent.
+        snake = self.anthropic_sdk_source_fields("snake", "")
+        camel = {**self.anthropic_sdk_source_fields("camel", ""),
+                 "cache_creation_input_tokens": "cacheWriteInputTokens"}
+        for cell in ("", " "):
+            with self.subTest(cell=repr(cell)):
+                events, summary = self.csv_usage(
+                    "provider,input_tokens,cache_read_input_tokens,"
+                    "cache_creation_input_tokens,inputTokens,cacheReadInputTokens,"
+                    "cacheWriteInputTokens,output_tokens,outputTokens\n"
+                    "anthropic,70,8192,4096,{0},{0},{0},5,{0}\n"
+                    "bedrock,{0},{0},{0},70,8192,4096,{0},5\n"
+                    ",70,8192,4096,{0},{0},{0},5,{0}\n".format(cell)
+                )
+                expected = [("anthropic", snake), ("bedrock", camel),
+                            ("anthropic-compatible", snake)]
+                for event, (provider, fields) in zip(events, expected):
+                    self.assertEqual(event["provider"], provider)
+                    self.assertEqual(event["total_input_tokens"], 12358)
+                    self.assertEqual(event["denominator_status"], "valid")
+                    self.assertEqual(event["warnings"], [])
+                    self.assertEqual(event["source_fields"], fields)
+                self.assertEqual(summary["denominator_status"], "valid")
+                self.assertEqual(summary["measured_cache_hit_ratio"], 0.6629)
+        # Snake columns plus only an empty SDK outputTokens alias.
+        for cell in ("", " "):
+            with self.subTest(output_alias=repr(cell)):
+                events, _ = self.csv_usage(
+                    "provider,input_tokens,cache_read_input_tokens,"
+                    "cache_creation_input_tokens,output_tokens,outputTokens\n"
+                    f"anthropic,70,8192,4096,5,{cell}\n"
+                )
+                self.assertEqual(events[0]["total_input_tokens"], 12358)
+                self.assertEqual(events[0]["denominator_status"], "valid")
+                self.assertEqual(events[0]["warnings"], [])
+                self.assertEqual(events[0]["source_fields"], snake)
+        # Snake read/input beside one blank Bedrock write column is mixed too.
+        for cell in ("", " "):
+            with self.subTest(sparse=repr(cell)):
+                events, _ = self.csv_usage(
+                    "provider,input_tokens,cache_read_input_tokens,cacheWriteInputTokens\n"
+                    f"anthropic,70,8192,{cell}\n"
+                )
+                self.assertEqual(events[0]["total_input_tokens"], 8262)
+                self.assertEqual(events[0]["denominator_status"], "valid")
+                self.assertEqual(events[0]["warnings"], [])
+                self.assertEqual(
+                    events[0]["source_fields"],
+                    {**snake, "cache_creation_input_tokens": None, "output_tokens": None},
+                )
+        # Explicit Anthropic rows under shared-casing columns: a blank Bedrock
+        # write is absent; the real Bedrock row keeps its write.
+        for cell in ("", " "):
+            with self.subTest(read_only_sdk=repr(cell)):
+                events, _ = self.csv_usage(
+                    "provider,inputTokens,cacheReadInputTokens,cacheWriteInputTokens\n"
+                    f"anthropic,70,8192,{cell}\nbedrock,70,8192,4096\n"
+                )
+                shared = {**camel, "output_tokens": None}
+                expected = [
+                    ("anthropic", 8262, {**shared, "cache_creation_input_tokens": None}),
+                    ("bedrock", 12358, shared),
+                ]
+                for event, (provider, total, fields) in zip(events, expected):
+                    self.assertEqual(event["provider"], provider)
+                    self.assertEqual(event["total_input_tokens"], total)
+                    self.assertEqual(event["denominator_status"], "valid")
+                    self.assertEqual(event["warnings"], [])
+                    self.assertEqual(event["source_fields"], fields)
+        # Single-shape Bedrock CSV keeps a blank cell's raw path.
+        for cell in ("", " "):
+            with self.subTest(single_shape=repr(cell)):
+                events, _ = self.csv_usage(
+                    "provider,inputTokens,cacheReadInputTokens,cacheWriteInputTokens,"
+                    f"outputTokens\nbedrock,70,8192,{cell},16\n"
+                )
+                self.assertEqual(events[0]["total_input_tokens"], 8262)
+                self.assertEqual(events[0]["denominator_status"], "valid")
+                self.assertEqual(events[0]["source_fields"], camel)
+
+    def test_analyze_usage_logs_accepts_empty_csv(self):
+        # A zero-byte CSV has no header and no rows; it is empty input, not an error.
+        events, summary = self.csv_usage("")
+        self.assertEqual(events, [])
+        self.assertEqual(summary["records"], 0)
+        self.assertEqual(summary["warnings"], [])
 
     def test_analyze_usage_logs_reports_gemini_interactions_provenance(self):
         event = self.normalized_event(
