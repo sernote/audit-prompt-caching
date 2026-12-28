@@ -67,7 +67,16 @@ checked.
 | source/nightly containing `017e9f4` | CLI/config `prefix_cache_retention_interval`; env is deprecated fallback | default `0`; resolved source must be shown |
 | other stable/legacy line | unknown without source/help/resolved config | do not transfer either matrix |
 
-Apply the following matrix per KV group, not once per model:
+On [`v0.36.0`](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_coordinator.py#L29-L68)
+or a source independently verified to have the equivalent validator, check the
+full manager set first. The coordinator rejects positive intervals when any
+`MambaManager` (or subclass) is present, even with SWA and regardless of
+alignment. With SWA and no Mamba manager, positive multiples of effective
+`scheduler_block_size` pass this check. Dense groups ignore periodic retention.
+`None` and `0` also pass (dense caching and semantic-boundary retention for
+Mamba, respectively). Verify full startup separately.
+
+Apply this historical `v0.27.1`/`017e9f4` matrix per KV group, not per model:
 
 | Runtime | Effective value | Dense/non-eligible groups | SWA/Mamba/hybrid groups |
 | --- | --- | --- | --- |
@@ -78,18 +87,8 @@ Apply the following matrix per KV group, not once per model:
 | post-`017e9f4` source/main | `0` | permitted no-op | semantic checkpoints: latest replay boundary and shared-prefix junctions |
 | post-`017e9f4` source/main | positive | startup/config error when no sparse group exists | additional periodic checkpoints; value is a multiple of effective `scheduler_block_size`; full-attention groups ignore it |
 
-In the post-commit validator, `ChunkedLocalAttentionSpec` is in the
-dense/non-eligible column. A pure dense configuration therefore has a
-no-op interpretation for post-commit `0`, while a positive interval is an
-error; it is not a sparse geometry merely because its name contains `Local`.
-The stable env-only `0` row is a configuration error, not the post-commit
-no-op semantics. `None` means the retention interval is disabled; it does not
-make a group eligible.
-
-Retention checkpoints on eligible SWA/Mamba groups are semantic checkpoints,
-including the latest replay boundary and shared-prefix junctions. Do not
-describe `0` as preserving exactly one last block. Positive values add periodic
-checkpoints and must be checked against the effective scheduler granularity.
+`None` disables the retention interval without making a group eligible. `0`
+can preserve multiple semantic boundaries.
 
 ## Geometry eligibility
 
@@ -104,10 +103,9 @@ not from a model architecture name or the words `local`, `sliding`, or `sink`:
 | `ChunkedLocalAttentionSpec` | not eligible in the checked validator |
 | unknown/new spec | `unknown` until a source/runtime probe confirms it |
 
-For a hybrid model, report every group separately: class, geometry, physical
-block size, retention eligibility, and behavior under the selected runtime
-matrix. Full-attention groups are not sparse groups and do not become eligible
-because another group in the model is SWA or Mamba.
+Apply the tagged model-wide validation above first. For hybrids, report each
+group's class, geometry, physical block size, retention eligibility (dense
+groups stay ineligible), and matrix behavior.
 
 ### Block-size evidence
 
