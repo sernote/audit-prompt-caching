@@ -1590,6 +1590,54 @@ class PromptCacheScriptsTest(unittest.TestCase):
         self.assertEqual(event["accounting_semantics"], "additive")
         self.assertEqual(event["total_input_tokens"], 2100)
 
+        analyzer = load_script_module("analyze_usage_logs.py")
+        mirrored = analyzer.normalize_event(
+            {"provider": "qwen", "usage": self.mixed_cache_usage()}, 0
+        )
+        self.assertEqual(
+            (mirrored["accounting_semantics"], mirrored["total_input_tokens"],
+             mirrored["cache_benefit_tokens"], mirrored["denominator_status"], mirrored["warnings"]),
+            ("additive", 2539, 2304, "valid", []),
+        )
+
+    @staticmethod
+    def mixed_cache_usage(**overrides):
+        return {
+            "input_tokens": 235, "output_tokens": 2,
+            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2304,
+            "prompt_tokens_details": {"cached_tokens": 2304}, **overrides,
+        }
+
+    def test_analyze_usage_logs_rejects_unlabeled_mixed_cache_counters(self):
+        analyzer = load_script_module("analyze_usage_logs.py")
+        cases = {
+            "documented": {"model": "qwen3.8-flash", "usage": self.mixed_cache_usage()},
+            "synthetic": {"usage": self.mixed_cache_usage(input_tokens=3000)},
+            "root-fallback": {"usage": {
+                "input_tokens": 3000, "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 2304, "cached_tokens": 2304,
+                "input_tokens_details": {"text_tokens": 36, "image_tokens": 2964},
+            }},
+        }
+        for name, record in cases.items():
+            for mode in (None, "additive", "inclusive"):
+                with self.subTest(case=name, mode=mode):
+                    event = analyzer.normalize_event(record, 0, accounting_mode=mode)
+                    summary = analyzer.summarize([record], accounting_mode=mode)
+                    self.assertEqual(event["denominator_status"], "invalid")
+                    self.assertEqual([w["code"] for w in event["warnings"]], ["MIXED_USAGE_ACCOUNTING_CONFLICT"])
+                    msg = event["warnings"][0]["message"].lower()
+                    self.assertTrue("route" in msg and "label" in msg and "qwen" not in msg, msg)
+                    self.assertEqual(summary["denominator_status"], "invalid")
+                    self.assertIsNone(summary["measured_cache_hit_ratio"])
+                    self.assertEqual([w["code"] for w in summary["warnings"]], ["MIXED_USAGE_ACCOUNTING_CONFLICT"])
+        control = {"usage": self.mixed_cache_usage(
+            input_tokens=3000, cache_creation_input_tokens=None, cache_read_input_tokens=None,
+        )}
+        summary = analyzer.summarize([control])
+        self.assertEqual((summary["denominator_status"], summary["warnings"]), ("valid", []))
+        self.assertEqual(summary["measured_cache_hit_ratio"], 0.768)
+
     def test_analyze_usage_logs_reports_anthropic_usage_provenance(self):
         event = self.normalized_event(
             {

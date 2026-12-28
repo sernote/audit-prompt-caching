@@ -88,7 +88,6 @@ def numeric_value(value):
 
 
 def walk(value, prefix=()):
-    """Yield every nested mapping together with its dot-path segments."""
     if isinstance(value, dict):
         yield value, prefix
         for key, child in value.items():
@@ -103,7 +102,6 @@ def dot_path(prefix, name):
 
 
 def extracted_value(value, names, prefix):
-    """Return the first present canonical value and its exact raw dot path."""
     if isinstance(value, dict):
         for name in names:
             if name in value:
@@ -112,7 +110,7 @@ def extracted_value(value, names, prefix):
 
 
 def first_number(record, names):
-    """Return the first nonzero alias, keeping the first present alias as evidence."""
+    """First nonzero alias, or first present alias."""
     first_present = (None, None)
     for obj, prefix in walk(record):
         for name in names:
@@ -130,7 +128,6 @@ def blank_source_fields():
 
 
 def extraction(**extracted):
-    """Split per-field (value, path) pairs into canonical values and provenance."""
     unknown = [field for field in extracted if field not in FIELD_ALIASES]
     if unknown:
         raise ValueError(f"non-canonical usage fields: {', '.join(sorted(unknown))}")
@@ -202,7 +199,6 @@ def mapping_at(record, path):
 
 
 def first_usage_envelope(record, paths, fields):
-    """Return the first envelope carrying any of ``fields`` and its raw path."""
     for path in paths:
         value = mapping_at(record, path)
         if has_any_field(value, fields):
@@ -280,8 +276,7 @@ def extract_openai(record):
         cache_write_tokens=openai_breakdown_value(
             usage, prefix, details, details_prefix, ("cache_write_tokens",)
         ),
-        # DashScope/Qwen OpenAI-compatible responses report explicit-cache
-        # writes inside the details object; the total stays inclusive.
+        # DashScope/Qwen explicit-cache writes inside details stay inclusive.
         cache_creation_input_tokens=extracted_value(
             details, ("cache_creation_input_tokens",), details_prefix
         ),
@@ -300,7 +295,6 @@ def anthropic_aliases(field):
 
 
 def anthropic_counters(record):
-    """Return (value, path) per field and whether aliases or Bedrock writes conflict."""
     usage, prefix = usage_envelope(record)
     provider = provider_name(record)
     sdk = provider in ("", "anthropic")
@@ -403,6 +397,16 @@ class UsageSurfaceAdapter:
 OPENAI_DETAILS_FIELDS = ("input_tokens_details", "prompt_tokens_details")
 
 
+def mixed_usage_conflict(record):
+    usage = usage_object(record)
+    scopes = (usage, *(mapping_at(usage, (k,)) for k in OPENAI_DETAILS_FIELDS))
+    return (
+        not provider_name(record)
+        and has_reported_field(usage, ANTHROPIC_SHAPE_FIELDS)
+        and any(has_reported_field(s, OPENAI_COMPATIBLE_CACHED_NAMES) for s in scopes)
+    )
+
+
 class OpenAIUsageAdapter(UsageSurfaceAdapter):
     shape = "openai"
     provider = "openai"
@@ -430,11 +434,8 @@ class OpenAIUsageAdapter(UsageSurfaceAdapter):
         ) and has_reported_field(usage, OPENAI_DETAILS_FIELDS)
 
 
-# OpenAI-compatible vendors whose official docs describe ``cached_tokens`` as a
-# subset of the prompt total (inclusive) and, where offered, an
-# Anthropic-compatible Messages route with additive cache_read/cache_creation
-# fields. A record must carry one of these labels in ``provider`` to opt in;
-# unlabeled wrapper usage stays ambiguous. Kept in sync with references/.
+# Labeled OpenAI-compatible vendors: inclusive cached_tokens, additive Messages.
+# Unlabeled wrapper usage stays ambiguous. Kept in sync with references/.
 OPENAI_COMPATIBLE_INCLUSIVE_PROVIDERS = frozenset(
     {
         "moonshot",
@@ -641,7 +642,6 @@ def qwen_chat_write_alias(adapter, record, source_fields):
 
 
 def inclusive_aggregates(row):
-    """Return the derived inclusive totals that must fit inside the input total."""
     benefit, write_total = row["cache_benefit_tokens"], row["cache_write_total_tokens"]
     return (
         ("cache_benefit_tokens", benefit),
@@ -747,12 +747,13 @@ def normalize_record(record, accounting_mode=None, index=None):
     alias = qwen_chat_write_alias(adapter, record, source_fields)
     mismatch = alias and writes[0] != writes[1]
     conflict = adapter.conflict(record)
+    mixed = adapter.shape == "openai" and mixed_usage_conflict(record)
     row["cache_benefit_tokens"] = row["cached_tokens"] + row["cache_read_input_tokens"]
     row["cache_write_total_tokens"] = writes[0] if alias and not mismatch else sum(writes)
     total_input_tokens = row["input_tokens"]
     if semantics == "additive":
         total_input_tokens += row["cache_benefit_tokens"] + row["cache_write_total_tokens"]
-    warnings = normalization_warnings(adapter, row, semantics, index)
+    warnings = [] if mixed else normalization_warnings(adapter, row, semantics, index)
     if mismatch:
         message = "Qwen Chat cache write aliases differ"
         warnings.append(
@@ -766,13 +767,22 @@ def normalize_record(record, accounting_mode=None, index=None):
         warnings.append(
             {"code": "ANTHROPIC_SDK_USAGE_CONFLICT", "index": index, "message": message}
         )
+    if mixed:
+        warnings.append({
+            "code": "MIXED_USAGE_ACCOUNTING_CONFLICT",
+            "index": index,
+            "message": (
+                "unlabeled usage mixes Anthropic cache counters with OpenAI cached-token "
+                "counters; verify compatibility route and label provider"
+            ),
+        })
     row.update(
         {
             "total_input_tokens": total_input_tokens,
             "accounting_semantics": semantics,
             "source_fields": source_fields,
             "denominator_status": "invalid"
-            if mismatch or conflict
+            if mismatch or conflict or mixed
             else denominator_status(row, semantics, total_input_tokens),
             "warnings": warnings,
         }
